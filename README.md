@@ -18,9 +18,10 @@ Around the aircraft, optional **ground stations** give a fleet a shared navigati
 - **Trajectory autopilot**: fly direct-to a point, or a multi-waypoint route flown as one **smooth curve** — every interior waypoint gets a `straight → clothoid → arc → clothoid → straight` fly-by transition sized from `R = V²/(g·tan(bank))`, and the aircraft pure-pursues an aim-point along the baked path.
 - **Planned speed profile**: a two-pass (brake-backward, accelerate-forward) profile over the whole route, so it holds cruise on the straights and arrives at each bend already slowed.
 - **Three flight modes**: **VTOL** (strafes onto the track), **FIXEDWING** (banks only, coordinated turns) and **HYBRID** (banks en route, strafes for precise pad work). One flight plan flies identically in all three.
-- **Runway departures**: commit a plan while standing on a published runway and it lines up, runs the strip, rotates, climbs straight out and only then turns for the route — in any flight mode. *(New; not yet flight-tested — see the changelog.)*
+- **Runway departures**: commit a plan while standing on a runway and it lines up, runs the strip, rotates, climbs straight out and flies the published departure procedure before joining the route — in any flight mode.
 - **Automatic landing, two kinds**: onto a **pad** (align → translate → descend → flare → touchdown) or onto a **runway** (straight-in on a glideslope, touching down in the touchdown zone and braking along the strip — the runway's *length* caps the approach speed). Missed approaches fly a **published go-around circuit** automatically and try again.
-- **Published approaches**: a field publishes its arrivals in `landing.db`, and the FMS picks the one that suits the aircraft's position and heading, with its minimum altitude and missed-approach circuit. Routes may name an approach (or another route) directly.
+- **Airways**: aerodromes publish **departure and arrival procedures** (SID/STAR-like), fix by fix, with altitude windows, speed caps, an initial approach fix and **circling loops** flown as many laps as the height change needs. Fly "to TMU" and the FMS picks the pad or the arrival and runway that suit your position and heading, with its missed-approach circuit. Routes may name a procedure (or another route) directly.
+- **Stevensen Chart**: a web-based chart of your world with the nav database on it — draw, drag and check procedures against every aircraft's own turn radius, climb and descent figures and the terrain, accept suggested procedures, and save straight to the fleet.
 - **Terrain avoidance**: with a terrain server in the world, the FMS keeps an automatic altitude floor along the track ahead — it only ever climbs, never descends you.
 - **HUD + GPWS**: a head-up display and a ground-proximity warning system — sink rate, terrain closure, terrain/obstacle ahead, altitude loss after take-off, too low terrain, decision-height callouts, autopilot disconnect — with spoken callouts from a voice-pack floppy.
 - **Automated ATC**: transponders on every aircraft, radar scopes (tower or airborne AWACS), and a controller that clears, holds or diverts aircraft between the landing facilities of an aerodrome so two never land on one pad.
@@ -40,7 +41,7 @@ Around the aircraft, optional **ground stations** give a fleet a shared navigati
 | **CC-Sable** (TechTastic) | provides the `sublevel` / `aero` API — the ship's live pose, velocity and inertia tensor |
 | **Advanced-Math** (TechTastic) | provides the `quaternion`, `vector`, `matrix` globals and the `pid` module the UAC is built on |
 
-The terrain builder (`terrain-data-server/terrainbuild/`) is a separate Java 17+ program run on the server machine, outside the game.
+The terrain builder (`terrain-data-server/terrainbuild/`) is a separate Java 17+ program run on the server machine, outside the game. The Stevensen Chart (`stevensen-chart/`) runs there too: Python 3 with numpy and Pillow, and `lua`.
 
 ## The computers at a glance
 
@@ -115,7 +116,10 @@ create-aeronautics-flight-system/
 │  └─ terrainbuild/                   the offline survey builder (Java source, build.sh, terrain-update.sh)
 ├─ atc-radar/                      -> ground/air: atc.lua, atcconf.lua (tower), atcconf.awacs.lua
 ├─ atc-controller/                 -> ground: atcctl.lua, atcctlconf.lua
-└─ tools/tickprobe.lua             (what loop rate a computer really gets on your server)
+├─ stevensen-chart/                (outside the game) the nav database's chart, editor and checker
+└─ tools/
+   ├─ tickprobe.lua                (what loop rate a computer really gets on your server)
+   └─ airways-convert/             (outside the game) converts a pre-2026-12-02 nav database
 ```
 
 **Your calibration lives in the `*conf.lua` files, and nothing else does**: `uacconf.lua`, `apconf.lua`, `manconconf.lua`, `gpwsconf.lua`, `atcconf.lua`, `atcctlconf.lua`, `terrainconf.lua`, `vecconf.lua`. Keep them when you update a program; no program carries a fallback copy of any value (a missing or truncated one is a boot error that names the missing knob, rather than a crash in the air). The relays and panels have no conf file — their protocol names and redstone faces are written at the top of each program.

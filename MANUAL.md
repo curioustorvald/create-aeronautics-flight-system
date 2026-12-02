@@ -2,6 +2,13 @@
 
 > A quaternion fly-by-wire autopilot for a Create: Aeronautics VTOL, on CC: Tweaked computers.
 
+> **New in the 2026-12-02 release** — the **airways format**: departure and arrival procedures
+> with altitude/speed constraints and circling, one record per runway strip, aerodromes as
+> destinations (§6.12); the **Stevensen Chart**, a web-based editor and checker for the nav
+> database (§6.16); runway-departure fixes and a decision log (§6.11); a corrected terrain survey
+> (§6.13). **The nav database format changed and old files are not read** — see `CHANGELOG.md`'s
+> upgrade notes (`tools/airways-convert/` converts an old database).
+>
 > **New in the 2026-11-18 release** — the one-computer hand-flying stick (§6.10), runway
 > departures (§6.11), published approaches and route references (§6.12), terrain avoidance and the
 > terrain server (§6.13), the HUD/GPWS (§6.14), ATC — transponders, radar and an automated
@@ -334,14 +341,14 @@ The external **monitor** on this computer is the **HSI**. In normal flight it ha
 
 ### 6.3 Automatic landing
 
-Landing sites live in `landing.db` — one line per site, naming a point that already exists in `points.db`:
+Landing sites — **facilities** — live in `landing.db`, each carrying its own position (full syntax in [`docs/09-navigation-database.md`](docs/09-navigation-database.md) §3):
 
 ```
-; NAME = type , direction , altitude , runway length (m; ignored for a pad)
-TMU=heli,n,69,0        <- a helipad: land facing north, pad surface at y=69
-TMV=rwy,s,69,295       <- a runway THRESHOLD at TMV: land heading south, 295 m of strip
-TMA=rwy,n,69,295       <- ...the same strip flown the other way, its own threshold point
+TMUH01=heli,666,588,64,n                 <- helipad H01 of aerodrome TMU: x,z, surface Y 64, nose north
+TMU18=rwy,609,598,609,893,64,narrow      <- ONE record per strip: start x,z -> end x,z, surface Y, width
 ```
+
+A runway record is named after the end it **starts** at (`<AERO><bearing>[L|R|C]`) and also defines the other end (here `TMU36`, landing north from 609,893): both are full landing sites. A **narrow** strip is refused by an airframe whose `apconf.lua` says `CFG.ATC.WIDE = true`. The three-letter **aerodrome** point (`TMU` in `points.db`) is a destination in its own right: the FMS picks the facility — a pad for an airframe with `CFG.PROC.PREFER_PAD`, else the best published arrival (§6.12).
 
 Two ways in, whichever the site type:
 
@@ -350,7 +357,7 @@ Two ways in, whichever the site type:
 
 **A pad (`heli`)** is flown straight down onto the point: **ALIGN** (swing to the pad heading, holding position) → **TRANSLATE** (close the last few metres precisely) → **DESCEND** → **FLARE** → **LANDED**. Throughout, the UAC holds the craft over the pad and on the landing heading while flying the commanded descent rate.
 
-**A runway (`rwy`)** is flown as a straight-in approach instead. The point is the **threshold**, and the strip runs from it for `runway length` metres in the landing direction (so `TMV=rwy,s,…,295` at `609,598` ends at `609,893`). When you confirm a plan that ends at a runway the FMS quietly adds a **FINAL** fix on the extended centreline (`DC.RWY_FINAL_M`, 3 km by default) so the path planner flies its own turn onto the runway heading; passing that fix arms the approach:
+**A runway (`rwy`)** is flown as a straight-in approach instead, onto the threshold of the end being landed on (`TMU18`: from 609,598 towards 609,893, heading 180). When you confirm a plan that ends at a runway the FMS quietly adds a **FINAL** fix on the extended centreline (`DC.RWY_FINAL_M`, 3 km by default) so the path planner flies its own turn onto the runway heading; passing that fix arms the approach:
 
 | Phase | What it is doing |
 |---|---|
@@ -480,13 +487,13 @@ Its display is drawn for a **single 1×1 monitor** (15×10 cells): a stick box, 
 
 ### 6.9 Nav data server — one waypoint database for a fleet
 
-*Optional, `nav-data-server/`, and **not** part of an aircraft.* Put it on the ground with a monitor and a keyboard. It holds the master `points.db` / `course.db` / `landing.db`, gives you a proper mouse-and-keyboard editor for them, and broadcasts them on `aer_navdata` every 30 s and immediately after any edit. Every FMS in range applies the update and acknowledges it.
+*Optional, `nav-data-server/`, and **not** part of an aircraft.* Put it on the ground with a monitor and a keyboard. It holds the master `points.db` / `course.db` / `landing.db`, gives you a proper mouse-and-keyboard editor for them, and broadcasts them on `aer_navdata` every 30 s and immediately after any edit. Every FMS in range applies the update and acknowledges it. **The 2026-12-02 release changed the file format** (§6.12): server, FMSes, HUD/GPWS, radar and ATC controller must all be updated together.
 
 - **The server is master and the flow is one way.** An FMS's own EDIT DATA screens still work, but they are transient — the next broadcast overwrites them. Changes meant to last belong on the server.
 - **Its roster is the point of it.** Each aircraft appears with its label, the revision it holds and its state: `IN SYNC`, `HELD <screen>` (the pilot is on a screen where swapping the database under them would be unsafe — it will apply as soon as they leave it), a fault, `UPDATING`, or `SILENT`. This is how you confirm an edit actually reached an aeroplane rather than assuming it.
 - **An update can never move a flight already under way.** The flown plan is a snapshot taken when it was confirmed, so a refresh that moves, renames or deletes a waypoint you are currently flying to changes nothing until the *next* plan.
 - The server refuses to send a points file that has stopped looking like one, so a corrupt master cannot wipe the fleet's databases from the air. Coordinates must be **whole numbers**, or the aircraft will silently drop the point.
-- It **re-reads its `.db` files from disk before every send**, so a file edited by hand (or by another program) goes out on the next broadcast without restarting anything.
+- It **re-reads its `.db` files from disk before every send, and watches them**: a file edited by hand or saved by the Stevensen Chart (§6.16) goes out ~1–2 s after it lands, without restarting anything. An aircraft applies it as soon as its FMS is on HOME or STATUS.
 - It also carries **`sites.db`** to the ATC controller (§6.15). The HUD/GPWS, the radar scopes and the ATC controller are clients too, so every map in the world is drawn from the one database the aircraft fly.
 
 ### 6.10 MANCON — the whole hand-flying stick on one computer
@@ -510,43 +517,57 @@ Its display is drawn for a **single 1×1 monitor** (15×10 cells): a stick box, 
 
 ### 6.11 Runway departures
 
-*Configured in `apconf.lua`'s `CFG.DEP`. New in this release and exercised under a simulator only — every number in `CFG.DEP` is an estimate until you fly it.*
+*Configured in `apconf.lua`'s `CFG.DEP`. Flown in the author's world (2026-12-02); every number in `CFG.DEP` is still a starting estimate for your airframe.*
 
-Commit a plan (DIRECT, ROUTE, or the auto-router) while the aircraft **stands on a published runway** — near-stationary, on the strip, within `GROUND_AGL` of its surveyed elevation, and not reported airborne by the squat switch — and the FMS flies it off the runway, in any flight mode:
+Commit a plan (DIRECT, ROUTE, or the auto-router) while the aircraft **stands on a published runway** — near-stationary, on the strip, within `GROUND_AGL` of its surveyed elevation, and not reported airborne by the squat switch (`CFG.DEP.SQUAT_VETO`; set it `false` on an airframe whose switch does not sense a runway surface) — and the FMS flies it off the runway, in any flight mode:
 
 ```
 READY ──(AP-NAV on)──▶ ALIGN ──▶ LINEUP ──▶ ROLL ──(VR)──▶ CLIMB ──(CLIMB_AGL)──▶ the route
 ```
 
-It turns onto the runway heading and the centreline (backtracking down the strip if it is standing past the best start point), rolls with the lift cut, rotates at `VR`, climbs straight out past the far end, and only then turns for the first fix — instead of rising off the strip and turning across it. **Departures are flown only in a direction `landing.db` publishes**: a strip used both ways must publish both ends. Anywhere else — airborne, on a pad — a commit behaves exactly as before. Tapping a panel on the Altitude Selector gives the take-off up and flies the plan as an ordinary one from wherever the aircraft is.
+It turns onto the runway heading and the centreline (backtracking down the strip if it is standing past the best start point), rolls with the lift cut, rotates at `VR`, climbs straight out past the far end, and only then turns for the first fix — instead of rising off the strip and turning across it. **If the strip publishes a departure procedure** (§6.12) the take-off is from the end that procedure names, and the procedure's fixes and climb follow the climb-out; a strip that publishes none can be left from either end. A **pad that publishes a departure** has it spliced in when a plan is committed parked within `CFG.PROC.PAD_DEP_R` of it. Tapping a panel on the Altitude Selector gives the take-off up and flies the plan as an ordinary one from wherever the aircraft is.
 
-### 6.12 Published approaches, go-around circuits and route references
+**Why didn't it run the runway?** Every FMS writes **`deplog.txt`** on its own disk: at every plan commit, its position, height, speed and squat switch, each strip end within 1 km with the reason it was or was not used, and then every phase of the ground run. Read that before guessing ([`docs/12-diagnostics-and-tools.md`](docs/12-diagnostics-and-tools.md) §10b).
 
-`landing.db` holds four kinds of record (full syntax in [`docs/09-navigation-database.md`](docs/09-navigation-database.md)):
+### 6.12 Airways: departures, arrivals, circling, missed approaches and route references
 
-| record | shape | what it is |
-|---|---|---|
-| landing site | `NAME=heli\|rwy,dir,alt,length` | a pad or a runway threshold (§6.3) |
-| go-around leg | `id=goaround,sx,sz,ex,ez,alt` | the older straight-leg missed-approach shape (§6.3) |
-| **go-around circuit** | `id=goaround-wp,minAlt,FIX,FIX,…` | **preferred.** The whole pattern drawn fix by fix, starting *and* ending at the runway it serves. It is flown like any route and descends by extending the glidepath back along it — no geometry to get right |
-| **published approach** | `id=appr,minAlt,FIX,FIX,…,SITE` | **how an aircraft arrives.** Publish one per direction a field can be arrived from; it must end at the site |
+*The airways format (2026-12-02). Full syntax: [`docs/09-navigation-database.md`](docs/09-navigation-database.md); how the FMS flies it: [`docs/02-fms-autopilot.md`](docs/02-fms-autopilot.md) §7 and §7c. The easy way to draw all of it is the Stevensen Chart (§6.16).*
 
-When a plan is prepared for a landing, the FMS **chooses the published approach that suits the aircraft's current position and heading**, splices its fixes in, and flies its minimum altitude and its field's missed-approach circuit. An approach is never flown backwards.
-
-`course.db` routes may now use **references** as tokens:
+**Procedures** are a header in `landing.db` plus their own numbered points in `points.db`:
 
 ```
-WAX-TMU=WAX,WAU-TMU                  <- "WAX, then whatever the route WAU-TMU flies"
-TMU-TMV=TMU,TAIMU,PDRNT,TMV_APPR4    <- "...then arrive by the published approach TMV_APPR4"
+landing.db:  WAXDA=dep,WAX24                  a DEPARTURE from the WAX24 end
+             TMUAB=arr,TMU36,TMU36_GAWP       an ARRIVAL onto TMU36, with its missed approach
+points.db:   TMUAB01=200,2201;iaf;alt>=150    fix 01: initial approach fix, at or above 150
+             TMUAB02=452,1297;alt>=150;spd<=60
+             TMUAB02C01=520,1400              a CIRCLING loop owned by TMUAB02 (C01, C02, ...)
 ```
 
-A route that names its approach is flown with that one rather than leaving the FMS to choose. References may nest (`CFG.COURSE_MAX_REF` deep).
+| tag | meaning |
+|---|---|
+| `iaf` | an arrival's initial approach fix: the latest point it may be joined at |
+| `alt>=N` / `alt<=N` | an altitude window at that fix (world Y) |
+| `spd<=N` | a speed cap from that fix on, braked for in advance |
 
-> **Known limitation:** an exact 180° reversal in a point list (a procedure turn) is dropped from the plan rather than flown, because the corner solver cannot build it. The aircraft flies straight on past the apex.
+- **Arriving.** A plan to an aerodrome or a facility picks the cheapest eligible arrival for the aircraft's position and heading, splices its fixes in and descends inside their windows on the glidepath extended back, then flies the straight-in final. An arrival is **never flown backwards**. Its missed approach is the go-around circuit it names, else one matched by runway.
+- **Departing.** From a runway (§6.11) or a pad that publishes one: the procedure's fixes are flown first, climbing to their `alt>=` (and to ALT-AP's selection if higher) — then ALT-AP gets the vertical back past the last fix.
+- **Circling.** A loop drawn on a fix is flown as many laps as the altitude change needs, decided when the plan is built (never more than `CFG.PROC.MAX_LAPS`): an arrival loses height in it, a departure gains it.
+- **Go-around circuits** (`id=goaround-wp,minAlt,TMU36,FIX,…,TMU36`) are unchanged: the whole pattern drawn fix by fix, starting *and* ending at the runway end it serves.
+
+`course.db` tokens may be points, other routes, arrivals, departures or facilities:
+
+```
+WAX-TMU=WAX,WAXDA,QATON,DSRET-TMU,TMU   <- "leave WAX by WAXDA, then the route DSRET-TMU, to TMU"
+TMU-WAX=TMU,UKRAN,...,QATON,WAXAA       <- "...then arrive by WAXAA"
+```
+
+A route that names its arrival or departure is flown with that one rather than leaving the FMS to choose. References may nest (`CFG.COURSE_MAX_REF` deep). `CFG.PROC` in `apconf.lua` configures the procedures (pad preference, climb gradient, circling limits, vertical gains); every value there is a starting estimate.
+
+> **Known limitations:** an exact 180° reversal in a point list (a procedure turn) is dropped from the plan rather than flown, because the corner solver cannot build it — draw a circling loop instead. The **auto-router** ("to destination") treats routes as two-way, so it may fly a procedure backwards on the way to an aerodrome (in down its departure, say) before the proper arrival is spliced on; name the route instead where that matters.
 
 ### 6.13 Terrain: the terrain server, terrain avoidance and the HSI map
 
-*Create: Aeronautics* gives an aircraft its own pose, but nothing gives it the shape of the world. **`terrain-data-server/`** fills that in: a ground computer serving a terrain survey fleet-wide on `aer_terrain`. The survey is built **outside the game** by `terrainbuild` — a Java program (source in `terrain-data-server/terrainbuild/`, `build.sh` builds the jar, JDK 17+) that reads the world's region files directly and writes one tile per region onto a CC disk. Put the jar beside your server launcher, run `java -jar terrainbuild.jar build` once with the server stopped, then `terrain-update.sh` from cron to keep it current around the aircraft. Everything about the format, the heights and the builder's options is in [`terrain-data-server/TERRAIN.md`](terrain-data-server/TERRAIN.md).
+*Create: Aeronautics* gives an aircraft its own pose, but nothing gives it the shape of the world. **`terrain-data-server/`** fills that in: a ground computer serving a terrain survey fleet-wide on `aer_terrain`. The survey is built **outside the game** by `terrainbuild` — a Java program (source in `terrain-data-server/terrainbuild/`, `build.sh` builds the jar, JDK 17+) that reads the world's region files directly and writes one tile per region onto a CC disk. Put the jar beside your server launcher, run `java -jar terrainbuild.jar build` once with the server stopped, then `terrain-update.sh` from cron to keep it current around the aircraft. Everything about the format, the heights and the builder's options is in [`terrain-data-server/TERRAIN.md`](terrain-data-server/TERRAIN.md). **Upgrading the jar from the 2026-11-18 release? Run `build --force` once**: that build decoded the heightmaps of a world with a raised build limit wrongly, charting real ground as floating obstacles in places. `terrainbuild.jar relief` (also run by `terrain-update.sh`) writes the map texture the Stevensen Chart draws.
 
 The survey is **one height per 16×16 m chunk, per 8 m of Y, and errs high on purpose** — it reports the top of the highest ground in each chunk, so clearance reads low and warnings come early.
 
@@ -598,14 +619,20 @@ The scope transmits nothing to any aircraft: pilots fly themselves; it shows who
 
 ```
 SITE=FACILITY,FACILITY(remark),...
-TMU=TMU,TMA(narrow),TMN(narrow)
+TMU=TMUH01,TMU36,TMU18,TMU27,TMU09
 ```
 
-An FMS inbound to a facility asks on `aer_atc` once it is within reach, and is told **cleared**, **divert** to another facility of the same site (offered in the order written), **hold** (hover or, for a FIXEDWING, orbit short of the field), or **uncontrolled** (the facility is in no site). The only remark today is `narrow`, which refuses an aircraft whose `apconf.lua` says `CFG.ATC.WIDE = true`; an unknown remark closes the facility rather than being ignored. Occupancy comes **only from responders**, so an aircraft without one is invisible to it; aircraft that fall silent while parked are remembered on disk (`parked.db`). It allocates ground only — no headings, altitudes or separation in the air.
+An FMS inbound to a facility asks on `aer_atc` once it is within reach, and is told **cleared**, **divert** to another facility of the same site (offered in the order written), **hold** (hover or, for a FIXEDWING, orbit short of the field), or **uncontrolled** (the facility is in no site). A runway's width comes from its `landing.db` record: a `narrow` strip refuses an aircraft whose `apconf.lua` says `CFG.ATC.WIDE = true`. The `(narrow)` remark still works for a pad; an unknown remark closes the facility rather than being ignored. Occupancy comes **only from responders**, so an aircraft without one is invisible to it; aircraft that fall silent while parked are remembered on disk (`parked.db`). It allocates ground only — no headings, altitudes or separation in the air.
 
 **Fail silent, both ways:** with no controller, every FMS lands where its plan says. A hold in force stays in force if the controller stops answering — the pilot's way out is **RELEASE ATC** on the FMS status screen, or any new plan. The client is switched per airframe with `CFG.ATC.ENABLE`.
 
 *The controller has run in the author's world but not yet through a complete flight test.*
+
+### 6.16 The Stevensen Chart — drawing and checking the nav database
+
+*`stevensen-chart/`, a small web app run on the server machine (Python 3 + numpy + Pillow, and `lua`). Setup in its [README](stevensen-chart/README.md).*
+
+A chart of your world — relief from `terrainbuild.jar relief`, floating terrain hatched from the terrain survey — with the nav database drawn on it Jeppesen-style, and an editor over the nav data server's master files: aerodromes, runways (drag the ends; the designator follows the bearing), helipads, departures, arrivals (drag fixes, set `alt>=`/`alt<=`/`spd<=`/IAF), circling loops, en-route points and courses. It **suggests** procedures (straight-in or base arrivals, departures, the reverse of an existing one) for you to accept or reject, has a **line-up tool** that puts fixes on a runway's extended centreline at a typed distance, and **checks** every procedure against each FMS's own `apconf.lua` — turn radius, a straight-in final, glidepath vs. altitude floors, climb gradient, missed approach, and terrain clearance from the survey. A save is backed up first and reaches the fleet in ~2 s (§6.9).
 
 ---
 

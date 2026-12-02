@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stevensen Chart</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <span class="brand">STEVENSEN&nbsp;CHART</span>
+  <span id="datadir" class="muted"></span>
+  <span class="grow"></span>
+  <label class="tog"><input type="checkbox" id="editEnroute"> edit en-route</label>
+  <button id="undoBtn" title="Ctrl+Z">Undo</button>
+  <button id="validateBtn">Validate</button>
+  <button id="saveBtn" class="primary">Save</button>
+  <span id="dirty" class="muted"></span>
+</header>
+<main>
+  <aside id="left">
+    <div class="sect">
+      <h3>Aerodrome</h3>
+      <select id="aeroSel"></select>
+      <div id="aeroTree"></div>
+    </div>
+    <div class="sect">
+      <h3>Courses</h3>
+      <input id="courseFilter" placeholder="filter">
+      <div id="courseList" class="list"></div>
+      <button id="newCourse">New course</button>
+    </div>
+    <div class="sect">
+      <h3>Find</h3>
+      <input id="findBox" placeholder="point / facility / procedure, Enter">
+    </div>
+  </aside>
+  <section id="mapwrap">
+    <canvas id="map"></canvas>
+    <div id="modeBanner" class="hidden"></div>
+    <div id="legend">
+      <span><i class="sw arr"></i>arrival</span><span><i class="sw dep"></i>departure</span>
+      <span><i class="sw ga"></i>missed appr.</span><span><i class="sw circ"></i>circling</span>
+      <span><i class="sw obst"></i>floating terrain</span>
+    </div>
+  </section>
+  <aside id="right">
+    <div id="editor" class="sect"><p class="muted">Select something on the chart, or an aerodrome on the left.</p></div>
+    <div class="sect">
+      <h3>Validation <span id="repCount" class="muted"></span></h3>
+      <label class="tog"><input type="checkbox" id="showInfo"> info</label>
+      <label class="tog"><input type="checkbox" id="onlySel" checked> selected only</label>
+      <div id="report" class="list"></div>
+    </div>
+  </aside>
+</main>
+<footer><span id="cursor"></span><span class="grow"></span><span id="toast"></span></footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

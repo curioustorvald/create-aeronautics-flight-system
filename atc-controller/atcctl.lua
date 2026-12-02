@@ -192,20 +192,48 @@ local function parsePoints(body)
     return pts
 end
 
--- Landing SITES only. The pattern shapes (goaround, goaround-wp, appr) are procedures, not
--- places; they are named here so that a fifth record shape cannot quietly become a facility.
-local PATTERNS = { goaround = true, ["goaround-wp"] = true, appr = true }
+-- AIRWAYS FORMAT (2026-12-01): a pad and a strip carry their OWN position in landing.db, and a
+-- strip is ONE record for both ends -- `TMU18=rwy,sx,sz,ex,ez,alt,width` is TMU18 landing from
+-- (sx,sz) towards (ex,ez) and TMU36 the other way. Each end becomes a site in the old shape
+-- (type, dir, alt, rwyLen) plus x, z. Same patterns as autopilot.lua's loadLanding; every other
+-- record shape (procedures, circuits) is not a place and is skipped. Returns true if T was one.
+local function parseFacility(t, out)
+    local rk, sx, sz, ex, ez, ralt, rw = t:match(
+        "^(%u%u%u%d%d[LRC]?)=rwy,(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%a+)$")
+    if rk then
+        local aero, nn, side = rk:match("^(%u%u%u)(%d%d)([LRC]?)$")
+        local other = string.format("%s%02d%s", aero, (tonumber(nn) + 17) % 36 + 1,
+            (side == "L" and "R") or (side == "R" and "L") or side)
+        sx, sz, ex, ez = tonumber(sx), tonumber(sz), tonumber(ex), tonumber(ez)
+        local dx, dz = ex - sx, ez - sz
+        local len = math.sqrt(dx * dx + dz * dz)
+        if len > 1 then
+            local b = math.deg(math.atan2(dx, -dz)) % 360
+            out[rk] = { type = "rwy", dir = string.format("%.2f", b), alt = tonumber(ralt),
+                rwyLen = len, x = sx, z = sz, width = rw:lower(), key = true }
+            out[other] = { type = "rwy", dir = string.format("%.2f", (b + 180) % 360),
+                alt = tonumber(ralt), rwyLen = len, x = ex, z = ez, width = rw:lower() }
+        end
+        return true
+    end
+    local hk, hx, hz, halt, hdir = t:match(
+        "^(%u%u%uH%d%d)=heli,(%-?%d+),(%-?%d+),(%-?%d+),([%a%.%d]+)$")
+    if hk then
+        out[hk] = { type = "heli", dir = hdir:lower(), alt = tonumber(halt), rwyLen = 0,
+            x = tonumber(hx), z = tonumber(hz), key = true }
+        return true
+    end
+    return false
+end
+
+-- Landing SITES only: pads and strip ends (parseFacility). Procedures and circuits are not
+-- places, and anything that is not a facility shape cannot quietly become one.
 local function parseLanding(body)
     local land = {}
     for line in body:gmatch("[^\r\n]+") do
         local t = trim(line)
         if t ~= "" and t:sub(1, 1) ~= ";" then
-            local name, ty, dir, alt, rwy =
-                t:match("^(%a+)=(%a+),([%a%.%d]+),(%-?%d+),(%-?%d+)$")
-            if name and not PATTERNS[ty:lower()] then
-                land[name] = { type = ty:lower(), dir = dir:lower(), alt = tonumber(alt),
-                               rwyLen = tonumber(rwy) }
-            end
+            parseFacility(t, land)
         end
     end
     return land
@@ -242,8 +270,8 @@ local function parseSites(body)
                 local s = { name = sname, facs = {} }
                 for _, tok in ipairs(splitTop(rest)) do
                     tok = trim(tok)
-                    local fname, rem = tok:match("^(%a+)%s*(%b())$")
-                    if not fname then fname = tok:match("^(%a+)$") end
+                    local fname, rem = tok:match("^(%w+)%s*(%b())$")
+                    if not fname then fname = tok:match("^(%w+)$") end
                     if not fname then
                         if tok ~= "" then
                             table.insert(faults, sname .. ": cannot read '" .. tok:sub(1, 16) .. "'")
@@ -291,6 +319,11 @@ end
 local function loadAll()
     DB.points  = parsePoints(readFile(CFG.POINTS_FILE) or "")
     DB.landing = parseLanding(readFile(CFG.LANDING_FILE) or "")
+    -- A facility's position is in landing.db now (airways format), not points.db; put it where
+    -- everything below (and a request's distance, TRK) looks for one.
+    for name, l in pairs(DB.landing) do
+        DB.points[name] = { name = name, x = l.x, z = l.z }
+    end
     local sites, order, faults = parseSites(readFile(CFG.SITES_FILE) or "")
     local fac, facOrder, advis = {}, {}, {}
     for _, sname in ipairs(order) do
@@ -303,6 +336,13 @@ local function loadAll()
             else
                 f = { name = fe.name, alt = 0, bad = "not a landing site" }
                 table.insert(faults, sname .. ": " .. fe.name .. " is not a landing site")
+            end
+            -- A NARROW strip (landing.db's width) is a `narrow` remark whether or not sites.db
+            -- says so: the record is the one source of that fact now.
+            if l and l.width == "narrow" then
+                local has = false
+                for _, r in ipairs(fe.remarks) do if r == "narrow" then has = true end end
+                if not has then table.insert(fe.remarks, "narrow") end
             end
             f.site, f.remarks, f.conf = sname, fe.remarks, {}
             for _, r in ipairs(fe.remarks) do

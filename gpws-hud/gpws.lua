@@ -268,9 +268,43 @@ function DB.loadPoints()
     f:close()
 end
 
--- Only the SITE shape (NAME=type,dir,alt,len) is read. The goaround/appr shapes in the same
--- file are procedures, not places -- they carry no elevation of their own and the FMS's
--- isLandingSite excludes them for the same reason.
+-- AIRWAYS FORMAT (2026-12-01): a pad and a strip carry their OWN position in landing.db, and a
+-- strip is ONE record for both ends -- `TMU18=rwy,sx,sz,ex,ez,alt,width` is TMU18 landing from
+-- (sx,sz) towards (ex,ez) and TMU36 the other way. Each end becomes a site in the old shape
+-- (type, dir, alt, rwyLen) plus x, z. Same patterns as autopilot.lua's loadLanding; every other
+-- record shape (procedures, circuits) is not a place and is skipped. Returns true if T was one.
+local function parseFacility(t, out)
+    local rk, sx, sz, ex, ez, ralt, rw = t:match(
+        "^(%u%u%u%d%d[LRC]?)=rwy,(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%a+)$")
+    if rk then
+        local aero, nn, side = rk:match("^(%u%u%u)(%d%d)([LRC]?)$")
+        local other = string.format("%s%02d%s", aero, (tonumber(nn) + 17) % 36 + 1,
+            (side == "L" and "R") or (side == "R" and "L") or side)
+        sx, sz, ex, ez = tonumber(sx), tonumber(sz), tonumber(ex), tonumber(ez)
+        local dx, dz = ex - sx, ez - sz
+        local len = math.sqrt(dx * dx + dz * dz)
+        if len > 1 then
+            local b = math.deg(math.atan2(dx, -dz)) % 360
+            out[rk] = { type = "rwy", dir = string.format("%.2f", b), alt = tonumber(ralt),
+                rwyLen = len, x = sx, z = sz, width = rw:lower(), key = true }
+            out[other] = { type = "rwy", dir = string.format("%.2f", (b + 180) % 360),
+                alt = tonumber(ralt), rwyLen = len, x = ex, z = ez, width = rw:lower() }
+        end
+        return true
+    end
+    local hk, hx, hz, halt, hdir = t:match(
+        "^(%u%u%uH%d%d)=heli,(%-?%d+),(%-?%d+),(%-?%d+),([%a%.%d]+)$")
+    if hk then
+        out[hk] = { type = "heli", dir = hdir:lower(), alt = tonumber(halt), rwyLen = 0,
+            x = tonumber(hx), z = tonumber(hz), key = true }
+        return true
+    end
+    return false
+end
+
+-- Only the FACILITIES are read. Procedures and go-around circuits in the same file are not
+-- places -- they carry no elevation of their own and the FMS's isLandingSite excludes them for
+-- the same reason.
 function DB.loadLanding()
     DB.LANDING = {}
     local f = io.open(LANDING_FILE, "r")
@@ -278,12 +312,7 @@ function DB.loadLanding()
     for line in f:lines() do
         local t = line:match("^%s*(.-)%s*$")
         if t ~= "" and t:sub(1, 1) ~= ";" then
-            local name, ty, dir, alt, rwy =
-                t:match("^(%a+)=(%a+),([%a%.%d]+),(%-?%d+),(%-?%d+)$")
-            if name and ty:lower():sub(1, 8) ~= "goaround" then
-                DB.LANDING[name] = { type = ty:lower(), dir = dir:lower(),
-                                     alt = tonumber(alt), rwyLen = tonumber(rwy) }
-            end
+            parseFacility(t, DB.LANDING)
         end
     end
     f:close()
@@ -311,7 +340,7 @@ end
 function DB.build()
     DB.SITES = {}
     for name, l in pairs(DB.LANDING) do
-        local p = DB.POINTS[name]
+        local p = l.x and l or DB.POINTS[name]     -- a facility's position is its own now
         if p and l.alt then
             -- The axis is resolved ONCE here, not per tick: this list is walked 20 times a
             -- second and the footprint test projects onto it every time.

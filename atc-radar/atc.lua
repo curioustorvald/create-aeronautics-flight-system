@@ -216,10 +216,44 @@ local function loadPoints()
     f:close()
 end
 
--- Only the SITE shape (NAME=type,dir,alt,len) is read here. The goaround/appr shapes in the
--- same file are procedures, not places -- they have no point of their own to draw at, and
--- the FMS's isLandingSite excludes them for the same reason. Matching that prefix test here
--- keeps a third record shape from quietly becoming an aerodrome on the scope.
+-- AIRWAYS FORMAT (2026-12-01): a pad and a strip carry their OWN position in landing.db, and a
+-- strip is ONE record for both ends -- `TMU18=rwy,sx,sz,ex,ez,alt,width` is TMU18 landing from
+-- (sx,sz) towards (ex,ez) and TMU36 the other way. Each end becomes a site in the old shape
+-- (type, dir, alt, rwyLen) plus x, z. Same patterns as autopilot.lua's loadLanding; every other
+-- record shape (procedures, circuits) is not a place and is skipped. Returns true if T was one.
+local function parseFacility(t, out)
+    local rk, sx, sz, ex, ez, ralt, rw = t:match(
+        "^(%u%u%u%d%d[LRC]?)=rwy,(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%a+)$")
+    if rk then
+        local aero, nn, side = rk:match("^(%u%u%u)(%d%d)([LRC]?)$")
+        local other = string.format("%s%02d%s", aero, (tonumber(nn) + 17) % 36 + 1,
+            (side == "L" and "R") or (side == "R" and "L") or side)
+        sx, sz, ex, ez = tonumber(sx), tonumber(sz), tonumber(ex), tonumber(ez)
+        local dx, dz = ex - sx, ez - sz
+        local len = math.sqrt(dx * dx + dz * dz)
+        if len > 1 then
+            local b = math.deg(math.atan2(dx, -dz)) % 360
+            out[rk] = { type = "rwy", dir = string.format("%.2f", b), alt = tonumber(ralt),
+                rwyLen = len, x = sx, z = sz, width = rw:lower(), key = true }
+            out[other] = { type = "rwy", dir = string.format("%.2f", (b + 180) % 360),
+                alt = tonumber(ralt), rwyLen = len, x = ex, z = ez, width = rw:lower() }
+        end
+        return true
+    end
+    local hk, hx, hz, halt, hdir = t:match(
+        "^(%u%u%uH%d%d)=heli,(%-?%d+),(%-?%d+),(%-?%d+),([%a%.%d]+)$")
+    if hk then
+        out[hk] = { type = "heli", dir = hdir:lower(), alt = tonumber(halt), rwyLen = 0,
+            x = tonumber(hx), z = tonumber(hz), key = true }
+        return true
+    end
+    return false
+end
+
+-- Only the FACILITIES are read here. Procedures and circuits in the same file are not places --
+-- they have no point of their own to draw at, and the FMS's isLandingSite excludes them for the
+-- same reason. (Procedure points in points.db are not drawn either: loadPoints reads letters-only
+-- names, so WAXDA03 never reaches the scope -- the en-route structure is what a scope shows.)
 local function loadLanding()
     LANDING = {}
     local f = io.open(LANDING_FILE, "r")
@@ -227,12 +261,7 @@ local function loadLanding()
     for line in f:lines() do
         local t = line:match("^%s*(.-)%s*$")
         if t ~= "" and t:sub(1, 1) ~= ";" then
-            local name, ty, dir, alt, rwy =
-                t:match("^(%a+)=(%a+),([%a%.%d]+),(%-?%d+),(%-?%d+)$")
-            if name and ty:lower():sub(1, 8) ~= "goaround" then
-                LANDING[name] = { type = ty:lower(), dir = dir:lower(),
-                                  alt = tonumber(alt), rwyLen = tonumber(rwy) }
-            end
+            parseFacility(t, LANDING)
         end
     end
     f:close()
@@ -253,7 +282,8 @@ local function loadAirways()
             if rest then
                 local prev = nil
                 for p in rest:gmatch("[^,]+") do
-                    local cur = POINTS[p]
+                    local l = LANDING[p]          -- a facility is not a point any more
+                    local cur = POINTS[p] or (l and l.x and { name = p, x = l.x, z = l.z })
                     if prev and cur then
                         local a, b = prev.name, cur.name
                         local key = (a < b) and (a .. "|" .. b) or (b .. "|" .. a)
@@ -296,6 +326,20 @@ local function buildSites()
                 s.kind = "heli"
             end
         end
+        table.insert(SITES, s)
+    end
+    -- ...and each FACILITY at its own position: a pad, and a strip ONCE (from the end its record
+    -- is keyed by; the other end is the same tarmac). Sorted, so the paint order is stable.
+    local facs = {}
+    for name, l in pairs(LANDING) do
+        if l.key and l.x then facs[#facs + 1] = name end
+    end
+    table.sort(facs)
+    for _, name in ipairs(facs) do
+        local l = LANDING[name]
+        local s = { name = name, x = l.x, z = l.z, kind = "heli", alt = l.alt }
+        local v = (l.type == "rwy") and resolveDirVec(l.dir)
+        if v then s.kind, s.ux, s.uz, s.len = "rwy", v[1], v[2], l.rwyLen end
         table.insert(SITES, s)
     end
 end

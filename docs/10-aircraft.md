@@ -253,6 +253,15 @@ knob, **and that file is the authority.**
   way.
 * `CFG.TAVOID.ENABLE = true` here as well.
 
+### Scout's squat switch does not sense a runway (2026-12-02)
+
+`deplog.txt` on #74 caught #78's switch (`front`) reporting **not down** with Scout standing still
+on WAX's strip (y 115.9 against the strip's 116, gs 0) — so every runway departure was refused as
+"airborne", which read in the air as "it took off like from a helipad". `CFG.DEP.SQUAT_VETO =
+false` in `74/apconf.lua` takes the switch out of that decision; landings still use it where it
+fires. Whether it ever fires on a runway is now in the log (`squat DOWN/up` lines, with height).
+If it is a contact that needs a matching block under it, pads have one and runways do not.
+
 ### Scout's lift is a PAIR SPLIT ACROSS TWO COMPUTERS
 
 `sendAlt` broadcasts `up` and `down` either side of `CFG.ALT_NEUTRAL`; **#84 drives its bank off

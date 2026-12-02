@@ -358,6 +358,23 @@ says so.
 
 ---
 
+## 10b. The FMS departure log — "why did it not run the runway?" (`deplog.txt`, 2026-12-02)
+
+Every FMS appends to `deplog.txt` on its own disk (capped at 16 KB, then it starts over):
+
+* at every plan commit — position, height, heading, ground speed, fix/heading flags and the
+  squat switch (`td fresh/stale` + signal); then why there is no departure at all (moving,
+  airborne by the squat switch, ENABLE off), or **every strip end within 1 km** with its verdict:
+  skipped (the plan names another departure / the strip departs from its other end only),
+  rejected with the reason (`not on it (along s of len, off centreline d)`, `not on the ground
+  (y, strip, GROUND_AGL)`, no join…), or a candidate with its cost; and what was installed;
+* every ground-run phase change (`READY -> ALIGN -> LINEUP -> ROLL -> CLIMB -> SID -> OFF`)
+  with position, ground speed and AP-NAV.
+
+The time column is the FMS's `os.clock()` (seconds since boot). A commit with no ground-run lines
+after `installed … phase READY` was armed and never started — AP-NAV off; one ending early in
+`OFF` was abandoned (AP-NAV off, or an ALT-AP tap).
+
 ## 11. What each program shows on its own screen
 
 You do not always need a tool.

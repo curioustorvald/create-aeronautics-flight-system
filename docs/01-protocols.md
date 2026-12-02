@@ -400,8 +400,10 @@ cli -> srv  { t="ack", rev, stamp, held, screen, fault, who }
   files once, harmlessly). #87 treats a sync **without** the field (an older server) as "keep
   the `sites.db` on this disk", never as "no sites".
 * **The server re-reads its own three files before every send**, periodic or in reply to a
-  `pull`, so a sync can never be older than #24's disk — a file hand-edited under the running
-  server goes out on the next broadcast. It refuses to adopt a missing or emptied file
+  `pull`, so a sync can never be older than #24's disk. It also **watches** the four files'
+  modification times every second (`NET.watch`, 2026-12-02): an edit made under the running
+  server — the Stevensen Chart's Save, a hand edit — is broadcast ~1–2 s after the files stop
+  changing (`NET.SETTLE`, 1 s, so a four-file save is never sent half-written). It refuses to adopt a missing or emptied file
   ([08](08-ground-stations.md) §1).
 
 Client-side safety (identical in `autopilot.lua`, `atc.lua` and `gpws.lua`):

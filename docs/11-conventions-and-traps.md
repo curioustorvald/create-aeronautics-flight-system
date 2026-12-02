@@ -336,7 +336,7 @@ tree is the workshop.
 **But the computers here are ahead of the package** — they are the development copies and carry
 features the release does not. **When package and computer disagree, the computer wins.**
 
-**Last full sync: 2026-11-18** (package branch `sync-2026-11-18`). Every role was mirrored from
+**Last full sync: 2026-12-02** (below); the one before, 2026-11-18 (package branch `sync-2026-11-18`). Every role was mirrored from
 Aer Togekiss's computer where it has one (UAC #1 with its conf, FMS #8 with its conf, the relays
 #3/#9/#10/#11/#12/#13/#14/#15, MANCON #6, GPWS #67, responder #45, radar #44 + #64's conf as the
 AWACS example, ATC controller #87, terrain server #68, nav data #24 with its `.db` files), from
@@ -347,6 +347,16 @@ true` in the rotation relay, the `scout_` → `aertogekiss_` protocol lines in `
 of the author's server path). **#72's `uac.lua` was not shipped** — it is a superset of #1's
 (`THRUST_TO_PITCH_FF`, `STRAFE_TO_ROLL_FF`, the yaw log columns) and the two forks should be
 merged before the next sync.
+
+**Sync of 2026-12-02** (package branch `sync-2026-12-02`, the airways release): FMS #8 with its
+conf, #24's program and `.db` files (also as the FMS's example data), GPWS #67, radar #44, ATC
+controller #87, `_docs/`, `terrainbuild`'s source and `terrain-update.sh`; new folders
+`stevensen-chart/` (the chart's repo minus `config.json`, plus a `config.example.json`) and
+`tools/airways-convert/` (`_airways/convert.py` + `landing.header`). Everything else was already
+level. New package-only edits: `terrainbuild`'s `relief` default output (`relief/` beside the jar,
+not the author's chart folder) and the cron path in `terrain-update.sh`; the docs README's
+preamble and its chart link; `docs/09`'s converter path; the chart README's setup section; a note
+on `convert.py`'s two world-specific tables. The UAC fork merge is still outstanding.
 
 ---
 

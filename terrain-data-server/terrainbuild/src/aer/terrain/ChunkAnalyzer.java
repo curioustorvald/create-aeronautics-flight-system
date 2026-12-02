@@ -91,6 +91,10 @@ final class ChunkAnalyzer {
     private boolean secHasStates;
 
     private int hmMBoff = -1, hmNLoff = -1, hmOFoff = -1;
+    private int hmMBcnt, hmNLcnt, hmOFcnt;   // longs in each array -- gives the entry width
+    /** World Y of the bottom of this chunk (its NBT `yPos` section times 16): heightmap values
+     *  count from here. -64 everywhere in this world today; read per chunk rather than assumed. */
+    int minY = MIN_Y;
 
     /** Per-level solid-block tally of the chunk just analysed. For `probe` only. */
     int[] counts() { return count; }
@@ -104,6 +108,7 @@ final class ChunkAnalyzer {
     boolean analyze(Nbt n, byte[] buf, int len) {
         java.util.Arrays.fill(count, 0);
         hmMBoff = hmNLoff = hmOFoff = -1;
+        minY = MIN_Y;
         boolean full = false, sawSections = false;
 
         n.reset(buf, 0, len);
@@ -126,6 +131,8 @@ final class ChunkAnalyzer {
                 readSections(n);
             } else if (t == Nbt.COMPOUND && n.bytesAre(no, nl, "Heightmaps")) {
                 readHeightmaps(n);
+            } else if (t == Nbt.INT && n.bytesAre(no, nl, "yPos")) {
+                minY = 16 * n.i32();
             } else {
                 n.skip(t);
             }
@@ -135,6 +142,49 @@ final class ChunkAnalyzer {
         classify(n.b);
         return true;
     }
+
+    /**
+     * RELIEF (the Stevensen Chart's map texture): only the three heightmaps, decoded into
+     * hmMB / hmNL / hmOF -- each "one above the highest block" of its kind, relative to the
+     * bottom of the world. No section is decoded, which is what makes a whole-world relief
+     * pass cheap next to `build`. false for a chunk that is not finished or has no heightmaps.
+     */
+    boolean heightmaps(Nbt n, byte[] buf, int len) {
+        hmMBoff = hmNLoff = hmOFoff = -1;
+        boolean full = false;
+        minY = MIN_Y;
+        n.reset(buf, 0, len);
+        if (n.u8() != Nbt.COMPOUND) return false;
+        int rootName = n.u16(); n.p += rootName;
+        for (;;) {
+            if (n.p >= n.len) return false;
+            int t = n.u8();
+            if (t == Nbt.END) break;
+            int nl = n.u16(), no = n.p;
+            n.p += nl;
+            if (t == Nbt.STRING && n.bytesAre(no, nl, "Status")) {
+                int sl = n.u16(), so = n.p;
+                n.p += sl;
+                full = n.bytesAre(so, sl, "minecraft:full") || n.bytesAre(so, sl, "full");
+            } else if (t == Nbt.COMPOUND && n.bytesAre(no, nl, "Heightmaps")) {
+                readHeightmaps(n);
+            } else if (t == Nbt.INT && n.bytesAre(no, nl, "yPos")) {
+                minY = 16 * n.i32();
+            } else {
+                n.skip(t);
+            }
+        }
+        if (!full || hmMBoff < 0 || hmNLoff < 0 || hmOFoff < 0) return false;
+        decodeHeightmapW(n.b, hmMBoff, hmMBcnt, hmMB);
+        decodeHeightmapW(n.b, hmNLoff, hmNLcnt, hmNL);
+        decodeHeightmapW(n.b, hmOFoff, hmOFcnt, hmOF);
+        return true;
+    }
+
+    /** Heightmap value at local column (x, z): index z*16+x, as the game stores it. */
+    int mb(int x, int z) { return hmMB[(z << 4) | x]; }
+    int nl(int x, int z) { return hmNL[(z << 4) | x]; }
+    int of(int x, int z) { return hmOF[(z << 4) | x]; }
 
     // ------------------------------------------------------------------------------
     // NBT walk
@@ -240,9 +290,9 @@ final class ChunkAnalyzer {
                 int cnt = n.i32(), off = n.p;
                 n.p += 8 * cnt;
                 if (cnt >= 37) {
-                    if (n.bytesAre(no, nl, "MOTION_BLOCKING")) hmMBoff = off;
-                    else if (n.bytesAre(no, nl, "MOTION_BLOCKING_NO_LEAVES")) hmNLoff = off;
-                    else if (n.bytesAre(no, nl, "OCEAN_FLOOR")) hmOFoff = off;
+                    if (n.bytesAre(no, nl, "MOTION_BLOCKING")) { hmMBoff = off; hmMBcnt = cnt; }
+                    else if (n.bytesAre(no, nl, "MOTION_BLOCKING_NO_LEAVES")) { hmNLoff = off; hmNLcnt = cnt; }
+                    else if (n.bytesAre(no, nl, "OCEAN_FLOOR")) { hmOFoff = off; hmOFcnt = cnt; }
                 }
             } else {
                 n.skip(t);
@@ -291,10 +341,30 @@ final class ChunkAnalyzer {
         count[lo + 1] += cHi;
     }
 
-    private void decodeHeightmap(byte[] b, int off, int[] out) {
+    /**
+     * The heightmap entry width is NOT always 9 bits: it is ceil(log2(world height + 1)), taken
+     * from the height the world had WHEN THAT CHUNK WAS SAVED. This world's build limit was
+     * raised at some point, so it holds both: a whole-world scan on 2026-12-02 found ~96% of
+     * chunks with vanilla's 37 longs (7 entries of 9 bits) and sections up to Y 320, and the
+     * rest -- every chunk saved since -- with 52 longs (5 of 11 bits) and sections up to
+     * Y 1023. Measured on TMU's pad chunk: 0x0007f0fe1fc3f87f is five 127s at 11 bits and
+     * garbage at 9. Entries never straddle a long, so the array length gives the width.
+     *
+     * Until 2026-12-02 the classifier decoded every chunk at 9 bits: right for the old chunks,
+     * garbage for the new ones -- exactly the ones round the places the fleet flies, since
+     * those are the chunks that get re-saved. Their anchor, F_WATER and F_TREES came out of
+     * that garbage. Fixed here, with a full rebuild.
+     */
+    private static final int HM_BITS = Integer.getInteger("aer.hmbits", 0);
+
+    private static void decodeHeightmapW(byte[] b, int off, int cnt, int[] out) {
+        // The SMALLEST width that packs `per` entries in a long (9 for vanilla's 7, 11 for this
+        // world's 5): 11 and 12 bits both give 5 per long, and the flat pad chunk says 11.
+        int per = (256 + cnt - 1) / cnt, bits = HM_BITS > 0 ? HM_BITS : 64 / (per + 1) + 1;
+        long mask = (1L << bits) - 1;
         for (int i = 0; i < 256; i++) {
-            long v = lng(b, off + 8 * (i / 7));
-            out[i] = (int) ((v >>> (9 * (i % 7))) & 511);   // "one above the highest block"
+            long v = lng(b, off + 8 * (i / per));
+            out[i] = (int) ((v >>> (bits * (i % per))) & mask);
         }
     }
 
@@ -308,11 +378,11 @@ final class ChunkAnalyzer {
         // --- the anchor: the level of the LOWEST surface column in the chunk ---------
         int anchor = -1;
         if (hmMBoff >= 0) {
-            decodeHeightmap(b, hmMBoff, hmMB);
+            decodeHeightmapW(b, hmMBoff, hmMBcnt, hmMB);   // "one above the highest block", from minY
             int lowest = Integer.MAX_VALUE;
             for (int i = 0; i < 256; i++) if (hmMB[i] > 0 && hmMB[i] < lowest) lowest = hmMB[i];
             if (lowest != Integer.MAX_VALUE) {
-                int y = MIN_Y + lowest - 1;
+                int y = minY + lowest - 1;
                 anchor = clampLevel((y - MIN_Y) / CELL);
             }
         }
@@ -377,13 +447,13 @@ final class ChunkAnalyzer {
 
         // --- water and canopy, straight off the heightmaps ---------------------------
         if (hmMBoff >= 0 && hmOFoff >= 0) {
-            decodeHeightmap(b, hmOFoff, hmOF);
+            decodeHeightmapW(b, hmOFoff, hmOFcnt, hmOF);
             int wet = 0;
             for (int i = 0; i < 256; i++) if (hmMB[i] > hmOF[i]) wet++;
             if (wet >= 128) flag |= F_WATER;
         }
         if (hmMBoff >= 0 && hmNLoff >= 0) {
-            decodeHeightmap(b, hmNLoff, hmNL);
+            decodeHeightmapW(b, hmNLoff, hmNLcnt, hmNL);
             int leafy = 0;
             for (int i = 0; i < 256; i++) if (hmMB[i] - hmNL[i] >= 3) leafy++;
             if (leafy >= 64) flag |= F_TREES;

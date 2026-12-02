@@ -34,7 +34,8 @@ public final class Main {
     static Path world, regionDir, outDir, statePath, activityPath;
     static int threads, maxRegions, throttleMs;
     static double radius;
-    static boolean force, quiet;
+    static boolean force, quiet, all;
+    static Path reliefOut;
     static List<double[]> near = new ArrayList<>();
 
     public static void main(String[] args) throws Exception {
@@ -70,6 +71,8 @@ public final class Main {
                     break;
                 }
                 case "--force":  force = true; break;
+                case "--all":    all = true; break;
+                case "--relief-out": reliefOut = Paths.get(args[++i]); break;
                 case "--quiet":  quiet = true; break;
                 case "--png":    imgOut = args[++i]; break;
                 case "--size":   imgSize = Integer.parseInt(args[++i]); break;
@@ -98,6 +101,9 @@ public final class Main {
             case "stats":  stats();    break;
             case "probe":  probe(px, pz); break;
             case "image":  image(px, pz, imgSize, Paths.get(imgOut)); break;
+            case "relief": Relief.run(reliefOut != null ? reliefOut
+                                      : jarDir().resolve("relief"),
+                                      all, threads > 0 ? threads : 4); break;
             default: usage();
         }
     }
@@ -115,6 +121,11 @@ public final class Main {
               stats   [opts]              report what is in the database
               probe   <x> <z> [opts]      analyse one chunk from the world, verbosely
               image   <x> <z> [opts]      render a PNG of the database around x,z
+              relief  [opts]              heightmap DATA tiles for the Stevensen Chart: one
+                                          512x512 PNG per region (--relief-out DIR, default
+                                          <directory holding the jar>/relief),
+                                          only regions the terrain database covers unless
+                                          --all; a region is redone when its .mca is newer
 
             options
               --world DIR         default <directory holding the jar>/world

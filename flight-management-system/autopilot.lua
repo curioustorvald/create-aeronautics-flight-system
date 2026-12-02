@@ -120,9 +120,13 @@ do
                     "MIN_MASS", "OVERRIDE_COOLDOWN", "FLAG"},
             ATC = {"ENABLE", "PROTOCOL", "WIDE", "RUNWAY_ONLY", "CONTACT_M", "INTERVAL",
                    "STALE", "HOLD"},
-            DEP = {"ENABLE", "STRIP_HALFW", "STRIP_MARGIN", "GROUND_AGL", "MAX_GS", "VR",
+            DEP = {"ENABLE", "STRIP_HALFW", "STRIP_MARGIN", "GROUND_AGL", "MAX_GS", "SQUAT_VETO", "VR",
                    "ROLL_ACCEL", "XTK_TOL", "CENTRE_T", "BACKTRACK_WEIGHT", "SPEED",
-                   "CLIMB_VS", "CLIMB_AGL", "STRAIGHT_M", "RUNOUT_M"} }) do
+                   "CLIMB_VS", "CLIMB_AGL", "STRAIGHT_M", "RUNOUT_M"},
+            -- PROC added 2026-12-01 (the airways format: departures, arrivals, constraints,
+            -- circling). Read at every plan commit and by the vertical on every procedure tick.
+            PROC = {"PREFER_PAD", "ALTAP_PROTOCOL", "ALTAP_STALE", "CLIMB_GRAD", "MAX_LAPS",
+                    "ALT_KP", "CLIMB_VS", "PAD_DEP_R"} }) do
         if type(res[t]) ~= "table" then
             error("apconf.lua's CFG." .. t .. " is not a table.", 0)
         end
@@ -489,61 +493,107 @@ local LANDING = {}      -- name -> {type="heli"|"rwy", dir=n/e/s/w/x/rawdeg, alt
 -- are patterns rather than places. One table rather than a dozen top-level locals: the main
 -- chunk is close to Lua's 200-local ceiling -- see the note in apconf.lua's DC block.
 local APR = {
-    -- The record shapes in landing.db that are PATTERNS: a go-around leg, a go-around circuit
-    -- and a published approach. None is tied to a point of its own and none may ever be offered
-    -- as a destination. Listed by name rather than tested as "anything that is not heli/rwy" so
-    -- that a hand-added SITE type still lands, while a fourth PATTERN shape has to be named
-    -- here before anything treats it as one -- the safe way round for both mistakes.
-    PATTERNS = { goaround = true, ["goaround-wp"] = true, appr = true },
+    -- The record shapes in landing.db that are PATTERNS: a go-around leg, a go-around circuit,
+    -- and (since the airways format of 2026-12-01) a DEPARTURE and an ARRIVAL header. None is
+    -- tied to a point of its own and none may ever be offered as a destination. Listed by name
+    -- rather than tested as "anything that is not heli/rwy" so that a hand-added SITE type
+    -- still lands, while a new PATTERN shape has to be named here before anything treats it as
+    -- one -- the safe way round for both mistakes.
+    PATTERNS = { goaround = true, ["goaround-wp"] = true, dep = true, arr = true },
+    CIRC = {},          -- circling loops: owner fix name -> { "WAXDA03C01", "WAXDA03C02", ... }
+    altSel = nil,       -- ALT-AP's selection as last heard on CFG.PROC.ALTAP_PROTOCOL (world Y)
+    altSelAt = -math.huge,
 }
 
+-- PROCEDURE POINT NAMES (airways format). A procedure's fixes are its own points, named
+-- `<AERO>D|A<letter><nn>` (WAXDA03), and a circling loop's are `<owner>C<nn>` (WAXDA03C02).
+-- Returns the procedure id, the fix number and the circling number (nil for a plain fix), or
+-- nil for any other name. The name IS the membership: nothing else ties a point to a procedure.
+function APR.procOf(name)
+    local id, n, c = name:match("^(%u%u%u[DA]%u)(%d%d)C(%d%d)$")
+    if id then return id, tonumber(n), tonumber(c) end
+    id, n = name:match("^(%u%u%u[DA]%u)(%d%d)$")
+    if id then return id, tonumber(n), nil end
+    return nil
+end
+
+-- A point's KIND drives the contextual pass radii, the HSI symbology and the ATC scope. Five
+-- letters is an en-route waypoint; a procedure fix is flown exactly like one (fly-by). Three
+-- letters is an aerodrome, and the facilities synthesised from landing.db (APR.index) are
+-- places too. Length used to be the whole test; names with digits in them made it a pattern.
 local function classify(name)
-    if #name == 5 then return "vor" end
+    if #name == 5 or APR.procOf(name) then return "vor" end
     return "poi"
 end
 
--- landing.db is hand-edited (see its own header); this program only reads it. A line
--- is NAME=type,dir,altitude,runwayLength. A point named here is a landing site the
--- autopilot can auto-land at; anything else is just a waypoint.
+-- The runway designator of the OTHER end of a strip: reciprocal bearing, L<->R (C stays).
+function APR.otherEnd(key)
+    local aero, nn, side = key:match("^(%u%u%u)(%d%d)([LRC]?)$")
+    if not aero then return nil end
+    local r = (tonumber(nn) + 18 - 1) % 36 + 1
+    side = (side == "L" and "R") or (side == "R" and "L") or side
+    return string.format("%s%02d%s", aero, r, side)
+end
+
+-- landing.db is hand-edited (see its own header) or written by #24 / the Stevensen Chart; this
+-- program only reads it. Record shapes (spec: _docs/09-navigation-database.md):
+--   TMUH01=heli,x,z,altitude,direction       a helipad: a published 3D point
+--   TMU18=rwy,sx,sz,ex,ez,altitude,width      a STRIP. One record, both ends: TMU18 lands from
+--                                              (sx,sz) towards (ex,ez), TMU36 the other way
+--   TMUAB=arr,TMU36[,missedApproachId]        an ARRIVAL; its fixes are TMUAB01.. in points.db
+--   WAXDA=dep,WAX06                           a DEPARTURE; likewise WAXDA01..
+--   <id>=goaround-wp,minAlt,<fixes...>        a go-around circuit (unchanged)
+--   <id>=goaround,sx,sz,ex,ez,alt             a straight go-around leg (unchanged)
+-- A facility's own position lives HERE now, not in points.db; APR.index puts it into POINTS so
+-- everything that flies to a point flies to it unchanged. Each strip end becomes one SITE in the
+-- old shape (type, dir, alt, rwyLen) plus where it is, which is what lets every landing,
+-- go-around and departure function below run on it without knowing strips exist.
 local function loadLanding()
     LANDING = {}
     local f = io.open(LANDING_FILE, "r")
     if not f then return end
+    local function seqOf(s)
+        local seq = {}
+        for p in s:gmatch("[^,]+") do
+            table.insert(seq, (p:match("^%s*(.-)%s*$")))
+        end
+        return seq
+    end
     for line in f:lines() do
         local t = line:match("^%s*(.-)%s*$")
         if t ~= "" and t:sub(1, 1) ~= ";" then
-            local name, ty, dir, alt, rwy = t:match("^(%a+)=(%a+),([%a%.%d]+),(%-?%d+),(%-?%d+)$")
-            -- GO-AROUND routes are a SECOND record shape in the same file: an arbitrary id,
-            -- then the two ends of a straight leg and the altitude to fly it at. They are NOT
-            -- landing sites (see isLandingSite) -- nothing flies TO one -- but they belong to
-            -- the runway they serve, so they live here. Which route serves which runway is
-            -- decided by geometry, not by the id: see LND.gaFor.
+            local rk, sx, sz, ex, ez, ralt, rw = t:match(
+                "^(%u%u%u%d%d[LRC]?)=rwy,(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%a+)$")
+            local hk, hx, hz, halt, hdir = t:match(
+                "^(%u%u%uH%d%d)=heli,(%-?%d+),(%-?%d+),(%-?%d+),([%a%.%d]+)$")
+            local pk, pty, pfac, pga = t:match("^(%u%u%u[DA]%u)=(%a+),([%w]+),?([%w_]*)$")
             local gid, gx1, gz1, gx2, gz2, galt =
                 t:match("^([%w_]+)=goaround,(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+)$")
-            -- ...and a THIRD, which is the one to publish: the same circuit written as a list
-            -- of ordinary points instead of one leg -- an id, the minimum altitude to fly the
-            -- pattern at, then the waypoint names, starting AND ending at the runway served.
-            -- Naming the runway is the point: this shape says which runway it belongs to
-            -- outright, where the straight-leg one has to be matched by geometry. When a
-            -- runway publishes both, this is the one flown (see LND.gaFor).
-            local wid, walt, wseq =
-                t:match("^([%w_]+)=goaround%-wp,(%-?%d+),(.+)$")
-            -- ...and a FOURTH: a published APPROACH. Same shape on the wire as the circuit
-            -- above -- an id, a minimum altitude, a list of fixes -- and a different meaning:
-            -- this is how the aircraft ARRIVES. A field publishes one per direction it can be
-            -- arrived from and the FMS picks between them (see the APPROACH PATTERNS section).
-            local aid, aalt, aseq =
-                t:match("^([%w_]+)=appr,(%-?%d+),(.+)$")
-            -- Both list shapes split their tail the same way; an unknown name in one is left in
-            -- and skipped later, exactly as a course naming a deleted point is.
-            local function seqOf(s)
-                local seq = {}
-                for p in s:gmatch("[^,]+") do
-                    table.insert(seq, (p:match("^%s*(.-)%s*$")))
+            local wid, walt, wseq = t:match("^([%w_]+)=goaround%-wp,(%-?%d+),(.+)$")
+            if rk then
+                sx, sz, ex, ez = tonumber(sx), tonumber(sz), tonumber(ex), tonumber(ez)
+                local dx, dz = ex - sx, ez - sz
+                local len = math.sqrt(dx * dx + dz * dz)
+                local other = APR.otherEnd(rk)
+                if len > 1 and other then
+                    -- compass bearing, the vocabulary resolveDirVec reads a number in
+                    local b = math.deg(atan2(dx, -dz)) % 360
+                    local w = rw:lower()
+                    LANDING[rk] = { type = "rwy", dir = string.format("%.2f", b),
+                        alt = tonumber(ralt), rwyLen = len, x = sx, z = sz,
+                        aero = rk:sub(1, 3), width = w, other = other }
+                    LANDING[other] = { type = "rwy", dir = string.format("%.2f", (b + 180) % 360),
+                        alt = tonumber(ralt), rwyLen = len, x = ex, z = ez,
+                        aero = rk:sub(1, 3), width = w, other = rk }
                 end
-                return seq
-            end
-            if gid then
+            elseif hk then
+                LANDING[hk] = { type = "heli", dir = hdir:lower(), alt = tonumber(halt),
+                    rwyLen = 0, x = tonumber(hx), z = tonumber(hz), aero = hk:sub(1, 3) }
+            elseif pk and (pty == "dep" or pty == "arr")
+                    and pk:sub(4, 4) == (pty == "dep" and "D" or "A") then
+                LANDING[pk] = { type = pty, fac = pfac, ga = (pga ~= "" and pga or nil),
+                    aero = pk:sub(1, 3), fixes = {} }
+            elseif gid then
                 LANDING[gid] = {
                     type = "goaround",
                     x1 = tonumber(gx1), z1 = tonumber(gz1),
@@ -551,28 +601,47 @@ local function loadLanding()
                 }
             elseif wid then
                 LANDING[wid] = { type = "goaround-wp", alt = tonumber(walt), seq = seqOf(wseq) }
-            elseif aid then
-                LANDING[aid] = { type = "appr", alt = tonumber(aalt), seq = seqOf(aseq) }
-            elseif name then
-                LANDING[name] = {
-                    type   = ty:lower(),
-                    dir    = dir:lower(),
-                    alt    = tonumber(alt),
-                    rwyLen = tonumber(rwy),
-                }
             end
+            -- Anything else -- including the retired `appr` shape -- is skipped, exactly as a
+            -- course naming a deleted point is. #24 refuses to write a line this would skip.
         end
     end
     f:close()
 end
 
--- A place the autopilot can be told to LAND at. Go-around circuits and published approaches
--- share landing.db but are not one: they have no point of their own, and nothing may offer one
--- as a destination. The test is the PATTERN whitelist rather than a prefix, so adding a fifth
--- record shape to the file cannot let it quietly become a destination by failing to match.
+-- A place the autopilot can be told to LAND at: a helipad or one end of a strip. Procedures and
+-- go-around circuits share landing.db but are not one: they have no point of their own, and
+-- nothing may offer one as a destination. The test is the PATTERN whitelist rather than a
+-- prefix, so adding a record shape to the file cannot let it quietly become a destination by
+-- failing to match.
 local function isLandingSite(name)
     local l = LANDING[name]
     return l ~= nil and not APR.PATTERNS[l.type]
+end
+
+-- Point TAGS (procedure and circling points only): `iaf`, `alt>=N`, `alt<=N`, `spd<=N`.
+-- Parsed into p.iaf / p.lo / p.hi / p.spd. An unknown tag is ignored here and refused by #24.
+function APR.parseTags(p, rest)
+    for tag in (rest or ""):gmatch(";%s*([^;]+)") do
+        tag = tag:match("^(.-)%s*$"):lower()
+        local op, v = tag:match("^alt([<>])=(%-?%d+)$")
+        if tag == "iaf" then p.iaf = true
+        elseif op == ">" then p.lo = tonumber(v)
+        elseif op == "<" then p.hi = tonumber(v)
+        else
+            v = tag:match("^spd<=(%d+)$")
+            if v then p.spd = tonumber(v) end
+        end
+    end
+end
+
+function APR.tagStr(p)
+    local t = ""
+    if p.iaf then t = t .. ";iaf" end
+    if p.lo then t = t .. string.format(";alt>=%d", p.lo) end
+    if p.hi then t = t .. string.format(";alt<=%d", p.hi) end
+    if p.spd then t = t .. string.format(";spd<=%d", p.spd) end
+    return t
 end
 
 local function loadPoints()
@@ -582,9 +651,11 @@ local function loadPoints()
     for line in f:lines() do
         local t = line:match("^%s*(.-)%s*$")
         if t ~= "" and t:sub(1, 1) ~= ";" then
-            local name, xs, zs = t:match("^(%a+)=(%-?%d+),(%-?%d+)$")
-            if name then
-                POINTS[name] = {name = name, x = tonumber(xs), z = tonumber(zs), kind = classify(name)}
+            local name, xs, zs, rest = t:match("^(%w+)=(%-?%d+),(%-?%d+)(.*)$")
+            if name and (name:match("^%a+$") or APR.procOf(name)) then
+                local p = {name = name, x = tonumber(xs), z = tonumber(zs), kind = classify(name)}
+                if APR.procOf(name) then APR.parseTags(p, rest) end
+                POINTS[name] = p
                 table.insert(POINT_ORDER, name)
             end
         end
@@ -593,11 +664,13 @@ local function loadPoints()
 end
 
 local function savePoints()
-    local pois, vors = {}, {}
+    local pois, vors, procs = {}, {}, {}
     for _, name in ipairs(POINT_ORDER) do
         local p = POINTS[name]
-        if p then
-            if p.kind == "vor" then
+        if p and not p.fac then
+            if APR.procOf(name) then
+                table.insert(procs, p)
+            elseif p.kind == "vor" then
                 table.insert(vors, p)
             else
                 table.insert(pois, p)
@@ -605,16 +678,100 @@ local function savePoints()
         end
     end
     local f = io.open(POINTS_FILE, "w")
+    local function put(p)
+        f:write(string.format("%s=%d,%d%s\n", p.name, math.floor(p.x + 0.5),
+            math.floor(p.z + 0.5), APR.tagStr(p)))
+    end
     f:write("; aerodromes and/or point-of-interests (always three letters)\n")
-    for _, p in ipairs(pois) do
-        f:write(string.format("%s=%d,%d\n", p.name, math.floor(p.x + 0.5), math.floor(p.z + 0.5)))
-    end
+    for _, p in ipairs(pois) do put(p) end
     f:write("; waypoints (VORs are always five letters long)\n")
-    for _, p in ipairs(vors) do
-        f:write(string.format("%s=%d,%d\n", p.name, math.floor(p.x + 0.5), math.floor(p.z + 0.5)))
-    end
+    for _, p in ipairs(vors) do put(p) end
+    f:write("; procedure points: <AERO>D|A<type><nn>[C<nn>]=x,z[;iaf][;alt>=N][;alt<=N][;spd<=N]\n")
+    for _, p in ipairs(procs) do put(p) end
     f:write("\n")
     f:close()
+end
+
+-- A copy of a point for a PLAN, carrying everything the planner and the vertical read: its
+-- procedure tags and which procedure it belongs to. Every point list the FMS flies is built
+-- through this, so a tag cannot be lost by one of the three commit paths copying by hand.
+function APR.pt(name)
+    local p = POINTS[name]
+    if not p then return nil end
+    return { name = p.name, x = p.x, z = p.z, kind = p.kind, lo = p.lo, hi = p.hi,
+             spd = p.spd, iaf = p.iaf, proc = (APR.procOf(p.name)), fac = p.fac }
+end
+
+-- Run after every (re)load of the three files: put each FACILITY into POINTS (it has no line in
+-- points.db any more), and collect each procedure's fixes and each circling loop in number
+-- order. Facilities are NOT added to POINT_ORDER, so savePoints never writes one and the point
+-- pickers do not list them (the LAND menu does, from LANDING).
+function APR.index()
+    for name, l in pairs(LANDING) do
+        if l.x and isLandingSite(name) then
+            POINTS[name] = {name = name, x = l.x, z = l.z, kind = "poi", fac = true}
+        end
+    end
+    local function byN(a, b) return a.n < b.n end
+    local circ = {}
+    for _, name in ipairs(POINT_ORDER) do
+        local id, n, c = APR.procOf(name)
+        local l = id and LANDING[id]
+        if l and l.fixes then
+            if c then
+                local owner = name:sub(1, 7)
+                circ[owner] = circ[owner] or {}
+                table.insert(circ[owner], {n = c, name = name})
+            else
+                table.insert(l.fixes, {n = n, name = name})
+            end
+        end
+    end
+    for _, l in pairs(LANDING) do
+        if l.fixes then
+            table.sort(l.fixes, byN)
+            for i, e in ipairs(l.fixes) do l.fixes[i] = e.name end
+        end
+    end
+    APR.CIRC = {}
+    for owner, list in pairs(circ) do
+        if POINTS[owner] then
+            table.sort(list, byN)
+            APR.CIRC[owner] = {}
+            for i, e in ipairs(list) do APR.CIRC[owner][i] = e.name end
+        end
+    end
+end
+
+-- Which aerodrome a name belongs to: itself for a three-letter point, the first three letters
+-- of a facility or a procedure (point or header). nil for anything else (an en-route fix).
+function APR.aeroOf(name)
+    if not name then return nil end
+    if #name == 3 then return name end
+    if isLandingSite(name) or APR.procOf(name)
+            or (LANDING[name] and LANDING[name].fixes) then
+        return name:sub(1, 3)
+    end
+    return nil
+end
+
+-- Is this a three-letter point with at least one landing facility? That is what makes it a
+-- DESTINATION the FMS can resolve to a pad or a strip end (APR.prep).
+function APR.isAerodrome(name)
+    if not (name and #name == 3) then return false end
+    for fname, l in pairs(LANDING) do
+        if l.aero == name and isLandingSite(fname) and POINTS[fname] then return true end
+    end
+    return false
+end
+
+-- May this aircraft use this facility at all? A NARROW strip refuses an airframe whose apconf
+-- says CFG.ATC.WIDE -- the same rule #87 applies, read from the same record.
+function APR.eligible(fname)
+    local l = LANDING[fname]
+    if not (l and isLandingSite(fname) and POINTS[fname]) then return false end
+    if l.type == "rwy" and l.width == "narrow" and CFG.ATC.WIDE then return false end
+    return true
 end
 
 local function loadCourses()
@@ -640,27 +797,23 @@ end
 --   * another COURSE -- that course's own (already-expanded) sequence is spliced in where the
 --     reference stood, so `WAX-TMU=WAX,WAU-TMU` flies "WAX, then whatever WAU-TMU flies"
 --     without restating its fixes.
---   * a published APPROACH from landing.db -- `AGS-TMV=AGS,...,TMV_APPR4` is "...then arrive by
---     TMV_APPR4", i.e. a route that names the arrival it is meant to be flown with instead of
---     leaving the FMS to pick one on its own at landing preparation. The approach's fixes are
---     spliced in through APR.expand, so a reference chain inside landing.db (an appr naming
---     another appr, an appr naming its missed approach) resolves exactly as it does when the
---     FMS chooses the same procedure itself, and the expansion ends at the landing site --
---     which is what makes such a course auto-land and what APR.prep then recognises as
---     "already flying one" (APR.established), picking up the published minimum and the missed
---     approach circuit with it.
+--   * an ARRIVAL from landing.db -- `TMU-NUK18=TMU,TAIMU,BULTA,NUKAB` is "...then arrive by
+--     NUKAB": its fixes and then its facility are spliced in, so the route ends at the strip end
+--     the arrival serves and auto-lands there, and APR.prep recognises the tail as "already
+--     flying one" -- picking up the arrival's constraints and its missed approach with it.
+--   * a DEPARTURE -- `WAX-TMU=WAX,WAXDA,...`: its fixes are spliced in (not its facility: the
+--     route already starts at the aerodrome), and DEP.plan then flies the strip that departure
+--     names rather than choosing one.
 -- A GO-AROUND id names no route: it is a missed-approach procedure, and splicing one into an
--- arrival would fly a lap of the aerodrome on the way in -- the same reason APR.expand refuses
--- to splice one. It is skipped here like any other unusable name.
+-- arrival would fly a lap of the aerodrome on the way in. It is skipped here like any other
+-- unusable name.
 -- Cycles and runaway nesting are bounded rather than trusted -- a name already on the
--- reference stack is skipped, and COURSE_MAX_REF caps the depth -- same shape and reasoning as
--- APR.expand further down, for landing.db's pattern-to-pattern references.
--- A reference is written where the route reaches its join fix, and the thing referenced very
--- often STARTS at that same fix (`TMU,TAIMU,PDRNT,TMV_APPR4` where the approach's own entry is
--- PDRNT). Two identical fixes in a row are a zero-length leg, which the corner solver has no
--- meaningful answer for, so the seam is collapsed as it is written. Only CONSECUTIVE repeats
--- go: a procedure that visits one fix twice with something in between is a procedure turn and
--- entirely deliberate (TMV_APPR1 does exactly that).
+-- reference stack is skipped, and COURSE_MAX_REF caps the depth.
+-- A reference is written where the route reaches its join fix, and the thing referenced may
+-- start there too. Two identical fixes in a row are a zero-length leg, which the corner solver
+-- has no meaningful answer for, so the seam is collapsed as it is written. Only CONSECUTIVE
+-- repeats go: a procedure that visits one place twice with something in between is a
+-- procedure turn and entirely deliberate.
 local function pushFix(out, nm)
     if out[#out] ~= nm then table.insert(out, nm) end
 end
@@ -679,14 +832,11 @@ local function expandCourseSeq(seq, seen, depth)
                 seen[nm] = nil
                 for _, s in ipairs(sub) do pushFix(out, s) end
             end
-        elseif land and land.type == "appr" then
-            -- landing.db's own reference stack, not this one: the two namespaces are separate
-            -- (a course cannot be a fix of an approach), so APR.expand gets a fresh stack
-            -- seeded with this id and bounded by its own APPR_MAX_REF, exactly as APR.forSite
-            -- calls it.
-            for _, s in ipairs(APR.expand(land, {[nm] = true}, 1)) do pushFix(out, s) end
+        elseif land and land.fixes then
+            for _, s in ipairs(land.fixes) do pushFix(out, s) end
+            if land.type == "arr" and POINTS[land.fac] then pushFix(out, land.fac) end
         end
-        -- Anything else is a name neither points.db, course.db nor an approach in landing.db
+        -- Anything else is a name neither points.db, course.db nor a procedure in landing.db
         -- has -- skipped, exactly what setRoute already did with a course naming a point that
         -- has since been deleted.
     end
@@ -723,6 +873,7 @@ end
 
 local function validatePointName(name)
     if not name or name == "" then return false, "Name required" end
+    if APR.procOf(name) then return true end     -- WAXDA03 / WAXDA03C02 (airways format)
     if not name:match("^%u+$") then return false, "Letters only" end
     if #name ~= 3 and #name ~= 5 then
         return false, "Name must be 3 (POI) or 5 (VOR) letters"
@@ -994,7 +1145,11 @@ local DEP = {
     s = 0, xtk = 0, xtkRate = 0, agl = 0, hdgErr = 0,   -- live, in RUNWAY coordinates
     centreAt = nil,     -- os.clock() LINEUP was lined up and short only of the centreline
     GROUND = { READY = true, ALIGN = true, LINEUP = true, ROLL = true },  -- owns navap
-    OWNS   = { ALIGN = true, LINEUP = true, ROLL = true, CLIMB = true },  -- owns the vertical
+    OWNS   = { ALIGN = true, LINEUP = true, ROLL = true, CLIMB = true, SID = true },  -- vertical
+    -- DEPARTURE PROCEDURE (airways format). sidLast is the index in NAV.points of the SID's last
+    -- fix: the FMS keeps the vertical (phase SID, DEP.sidTick) until it is passed, and hands it
+    -- back to ALT-AP with `cancel`. SIDREADY is a pad departure waiting for AP-NAV.
+    sid = nil, sidLast = nil, vs = 0,
 }
 
 -- SQUAT SWITCH ---------------------------------------------------------------
@@ -1043,6 +1198,10 @@ function TD.loop()
             -- redstone.getInput hands back a boolean; tolerate 0/1 rather than read a 1 as
             -- "airborne" if the sender is ever rewritten to send numbers.
             local down = (msg.touchedDown ~= false and msg.touchedDown ~= 0)
+            if down ~= TD.signal or not TD.lastHeard then   -- every change of the switch, with the height
+                DEP.log(string.format("squat %s  pos %.1f,%.1f y %.1f gs %.2f", down and "DOWN" or "up",
+                    NAV.posX or 0, NAV.posZ or 0, NAV.posY or 0, NAV.groundSpeed or -1))
+            end
             if down and not TD.signal then TD.since = os.clock() end   -- rising edge starts the hold
             if not down then TD.since = nil end
             TD.signal, TD.lastHeard = down, os.clock()
@@ -1517,6 +1676,31 @@ end
 -- transitions -> iterate speed<->geometry to convergence -> bake the sampled polyline that
 -- PLAN.carrot/speedAt/course/passed serve at runtime. Called once when the pilot confirms a
 -- plan (setDirectTo / setRoute / RTR.setSolvedRoute).
+-- PROCEDURE SPEED LIMITS (airways format): a fix tagged `spd<=N` caps the plan from that fix on,
+-- for as long as the plan stays in the same procedure (its circling loops included) -- and, for
+-- an arrival, on to the facility and its FINAL fix. The cap goes into the curvature LIMITS, so
+-- the baked profile's backward pass brakes for it in advance exactly as it brakes for a bend,
+-- and the speed is met AT the fix rather than after it. wpS[i] is where pts[i] sits on the path.
+function PLAN.capLimits(pts, wpS, samples, limits)
+    local spans, cap, proc = {}, nil, nil
+    for i, p in ipairs(pts) do
+        if p.spd then
+            cap, proc = p.spd, p.proc
+        elseif cap and p.proc ~= proc
+                and not ((p.fac or p.name == "FINAL") and proc and proc:sub(4, 4) == "A") then
+            cap, proc = nil, nil
+        end
+        spans[i] = cap
+    end
+    local i = 1
+    for k, sm in ipairs(samples) do
+        while wpS[i + 1] and sm.s >= wpS[i + 1] do i = i + 1 end
+        if spans[i] and wpS[i] and sm.s >= wpS[i] then
+            limits[k] = math.min(limits[k], spans[i])
+        end
+    end
+end
+
 function PLAN.build(pts)
     PLAN.samples, PLAN.wpS, PLAN.cursor = {}, {}, 1
     PLAN.lastX, PLAN.lastZ, PLAN.lastS, PLAN.lastD2 = nil, nil, 0, math.huge
@@ -1577,6 +1761,7 @@ function PLAN.build(pts)
         for k, sm in ipairs(samples) do
             limits[k] = (math.abs(sm.kappa) > 1e-9) and math.sqrt(turnAccel / math.abs(sm.kappa)) or SPEED_FULL
         end
+        PLAN.capLimits(pts, wpS, samples, limits)
         PLAN.bakeSpeedProfile(samples, limits, DC.BRAKE_DECEL, DC.ACCEL_MAX, DC.FINAL_ARRIVE_SPEED)
         PLAN.applyArriveBrake(samples, DC.ARRIVE_DECEL, DC.FINAL_ARRIVE_SPEED)
 
@@ -2184,7 +2369,7 @@ local function broadcastCurrent()
         -- with no lateral control at all. Same flag, same reason, as the glideslope.
         -- A departure's climb-out is the same case: the climb is on the autoland channel until
         -- CLIMB_AGL, and the turn off the runway falls inside that for a FIXEDWING.
-        glide = (LND.ga or DEP.phase == "CLIMB") or nil,
+        glide = (LND.ga or DEP.phase == "CLIMB" or DEP.phase == "SID") or nil,
         -- ROUTE-START ALIGN HOLD (2026-09-04). cruiseCap is already forced to 0 while
         -- NAV.aligning (dynamicSpeedTarget), but that alone only zeroes the UAC's ENROUTE
         -- along-track term -- the velocity component TOWARD the target. It says nothing about
@@ -2217,6 +2402,8 @@ local function broadcastVertical()
         if DEP.phase == "CLIMB" then
             rednet.broadcast({ cmd = "descend", vs = CFG.DEP.CLIMB_VS, dep = true },
                 AUTOLAND_PROTOCOL)
+        elseif DEP.phase == "SID" then
+            rednet.broadcast({ cmd = "descend", vs = DEP.vs, dep = true }, AUTOLAND_PROTOCOL)
         elseif DEP.owns() then
             rednet.broadcast({ cmd = "landed", squat = (TD.fresh() and TD.signal) or nil,
                 dep = true }, AUTOLAND_PROTOCOL)
@@ -2628,6 +2815,9 @@ function LND.gaTick()
         -- recover from (RWY_GS_MARGIN buys authority to catch it from above only).
         local gsTan = LND.gsTanFor(NAV.landSite)
         local path  = LND.siteAlt + LND.gaRemaining() * gsTan
+        -- An ARRIVAL's `alt<=` windows ahead, extended back on the same slope, bound it too
+        -- (airways format): the same ramp, so the same feed-forward below.
+        if LND.appr then path = math.min(path, APR.ceilAhead(gsTan)) end
         if path < want then
             -- FEED-FORWARD. Once the glidepath binds, `want` is a RAMP falling at
             -- groundSpeed*gsTan every second, and a plain proportional law tracks a ramp with a
@@ -2643,112 +2833,82 @@ function LND.gaTick()
         -- altitude just means going around again.
         if NAV.index >= 3 then want = LND.gaExitAlt end
     end
+    -- ...and never below the `alt>=` of the fix being flown to (a procedure fix's floor holds
+    -- until it is passed). Floors win over the glidepath: a window that says otherwise is a
+    -- data fault, and the high side is the one the approach can recover from.
+    local nx = NAV.points[NAV.index]
+    if nx and nx.lo and want < nx.lo then want, ff = nx.lo, 0 end
     LND.vs = clamp(ff + (want - NAV.posY) * LG.RWY_GA_ALT_KP,
         -LG.RWY_VS_MAX, LG.RWY_GA_CLIMB_VS)
 end
 
--- APPROACH PATTERNS ------------------------------------------------------------
--- landing.db's FOURTH record shape (the pilot's version of all this is in apconf.lua's
--- LG.APPR_* block):
+-- ARRIVALS (airways format, 2026-12-01) ----------------------------------------
+-- landing.db's `arr` record: `TMUAB=arr,TMU36[,TMU36_GAWP]`, its fixes TMUAB01.. in points.db.
+-- An aerodrome publishes one per direction it can be arrived from, and the FMS picks ONE when
+-- the plan is prepared -- which is ALSO how it decides which end of a strip to land on: the
+-- arrival names its facility. (The pilot's knobs are apconf.lua's LG.APPR_* and CFG.PROC.)
 --
---   `<id>=appr,minimumAltitude,<fixes...>`
+-- Everything after the choice is an ordinary route: the fixes are spliced in ahead of the
+-- facility (APR.prep, called beside LND.rwyPrep) and flown with the same corners, speed profile
+-- and straight-in final as any plan. What is NOT ordinary is the VERTICAL channel: once the
+-- arrival is under way (APR.due) the FMS owns it and flies LND.gaTick's waypoint branch --
+-- hold the altitude it joined at, descend on the glidepath extended back along the rest of the
+-- plan, never above an `alt<=` window ahead (that limit extended back on the same slope), never
+-- below the next fix's `alt>=`.
 --
--- A PUBLISHED ARRIVAL: the fixes to fly, in order, ending at the landing site it serves --
--- which is also how it is matched to that site, by NAME, with nothing inferred, exactly as a
--- `goaround-wp` circuit is. A field publishes one per direction it can be arrived from, and the
--- FMS picks ONE when the plan is prepared. That choice is the feature: landing.db's own words
--- are "on preparation to the landing, the FMS MUST choose the most suitable approach pattern
--- according to its current position and heading", and APR.cost is what "most suitable" means.
---
--- Everything after the choice is an ordinary route. The chosen fixes are spliced into the plan
--- ahead of the landing site (APR.prep -- the counterpart of LND.rwyPrep, and called beside it)
--- and the en-route planner flies them with the same jerk-limited corners, the same baked speed
--- profile and the same straight-in final as any other plan. There is no approach state machine
--- here, and deliberately so: the same reason GA.buildWp is eight lines long.
---
--- What is NOT ordinary is the VERTICAL channel. A published approach comes with a minimum
--- altitude because these procedures put the last fix a few hundred metres from the threshold,
--- and cruise height cannot be flown off in that distance -- the approach would arrive high,
--- fail to catch the glidepath and go around for ever. So entering the pattern hands the
--- vertical to the FMS (APR.arm), which flies it exactly the way a published go-around circuit
--- is already flown: hold the published minimum until the glidepath -- extended back along
--- whatever is left of the plan -- sinks below it, then ride it down to the threshold. That is
--- LND.gaTick's waypoint branch, unchanged and now doing both jobs.
---
--- REFERENCES. landing.db says a pattern may name another pattern's id in its fix list, and the
--- two directions of that mean different things -- as they do on a real approach chart:
---   * naming another APPROACH continues as that approach, its fixes spliced in where the
---     reference stood. It is how a family of arrivals shares one common tail:
---     `TMV_APPR3=appr,150,NTARI,TMV_APPR2` is "NTARI, then fly TMV_APPR2".
---   * naming a GO-AROUND contributes only the runway that circuit serves, and records the
---     circuit as THIS approach's missed-approach procedure (LND.gaFor honours it):
---     `TMA_APPR1=appr,150,KUTAC,UKRAN,TMA_GAWP` is "KUTAC, UKRAN, land at TMA -- and if you
---     miss, fly TMA_GAWP". Splicing the circuit's own fixes in here instead would fly a whole
---     lap of the aerodrome on ARRIVAL, which is not what a missed approach printed at the
---     bottom of an approach chart means.
+-- The IAF tag is the LATEST fix an arrival may be joined at: anything before it may be cut
+-- (a "direct to <fix>" onto the procedure), nothing after it. Untagged, the first fix is the
+-- IAF and the whole arrival is flown. Because a procedure's fixes are its own points, no
+-- en-route course can be "accidentally sitting on" one -- the old APPR scheme's whole
+-- apparatus for telling a coincidence from a procedure (flownRun, inTrim) is gone with it.
 
--- Expand one pattern's fix list per those rules. Returns the flat list of names and the id of
--- the missed-approach circuit it named (nil if it named none).
--- Cycles and runaway nesting are bounded rather than trusted -- an id already on the stack is
--- skipped, and APPR_MAX_REF caps the depth -- because this runs on data that arrived over
--- rednet from the nav data server and that nobody has flown yet.
-function APR.expand(rec, seen, depth)
-    local out, ga = {}, nil
-    for _, nm in ipairs(rec.seq or {}) do
-        local ref = LANDING[nm]
-        if POINTS[nm] then
-            table.insert(out, nm)                  -- an ordinary fix (or the site at the end)
-        elseif ref and ref.type == "appr" then
-            if not seen[nm] and depth < LG.APPR_MAX_REF then
-                seen[nm] = true
-                local sub, subGa = APR.expand(ref, seen, depth + 1)
-                seen[nm] = nil
-                for _, s in ipairs(sub) do table.insert(out, s) end
-                ga = ga or subGa
-            end
-        elseif ref and APR.PATTERNS[ref.type] then
-            -- A go-around: this approach's missed-approach procedure, plus -- for the waypoint
-            -- shape, which starts and ends at the runway it serves -- the name of that runway,
-            -- which is the site this approach is FOR. The straight-leg shape names no runway,
-            -- so it contributes the pairing and nothing else.
-            ga = ga or nm
-            local rwy = ref.seq and ref.seq[#ref.seq]
-            if rwy and POINTS[rwy] then table.insert(out, rwy) end
-        end
-        -- Anything else is a name this aircraft's points.db does not have, and is skipped --
-        -- exactly what setRoute does with a course naming a point that has since been deleted.
-    end
-    return out, ga
-end
-
--- Every published approach that serves this site, as flyable fixes. An approach QUALIFIES by
--- ending at the site's name, and is never reversed to make it fit: a go-around circuit may be
--- flown either way round (both ends of one strip share it), but an approach runs one way only,
--- into the field. The trailing site entry is dropped from the fixes -- the plan already ends
--- with it, and the pattern's job is only to say how to get there.
--- Ordered by id, because pairs() order is not stable across boots and two approaches costing
--- the same must not give the aerodrome a different shape every time the computer reboots.
-function APR.forSite(siteName)
+-- The arrivals that serve TARGET -- an aerodrome (any of its facilities) or one facility --
+-- and that this aircraft may fly (APR.eligible: a WIDE airframe never gets a narrow strip).
+function APR.arrivals(target)
     local out = {}
     for id, e in pairs(LANDING) do
-        if e.type == "appr" then
-            local seq, ga = APR.expand(e, {[id] = true}, 1)
-            if #seq >= 2 and seq[#seq] == siteName then
-                local fixes = {}
-                for i = 1, #seq - 1 do
-                    local p = POINTS[seq[i]]
-                    if p then
-                        table.insert(fixes, {name = p.name, x = p.x, z = p.z, kind = p.kind})
-                    end
-                end
-                if #fixes >= 1 then
-                    table.insert(out, {id = id, alt = e.alt, ga = ga, fixes = fixes})
-                end
+        if e.type == "arr" and #e.fixes >= 1 and APR.eligible(e.fac)
+                and (e.fac == target or e.aero == target) then
+            local fixes, iaf = {}, 1
+            for i, nm in ipairs(e.fixes) do
+                fixes[i] = APR.pt(nm)
+                if fixes[i].iaf then iaf = i end
             end
+            out[#out + 1] = {id = id, fac = e.fac, ga = e.ga, fixes = fixes, iaf = iaf}
         end
     end
     table.sort(out, function(a, b) return a.id < b.id end)
     return out
+end
+
+-- The departures that start at facility FAC.
+function APR.departures(fac)
+    local out = {}
+    for id, e in pairs(LANDING) do
+        if e.type == "dep" and e.fac == fac and #e.fixes >= 1 then
+            local fixes = {}
+            for i, nm in ipairs(e.fixes) do fixes[i] = APR.pt(nm) end
+            out[#out + 1] = {id = id, fac = fac, fixes = fixes}
+        end
+    end
+    table.sort(out, function(a, b) return a.id < b.id end)
+    return out
+end
+
+-- Snapshot a facility as the landing site (invariant I6: a refresh cannot move it under us).
+function APR.setSite(name)
+    local li = LANDING[name]
+    NAV.landSite = { name = name, dir = li.dir, alt = li.alt, type = li.type,
+                     rwyLen = li.rwyLen, width = li.width }
+end
+
+-- The altitude the aircraft will be at when it gets there: ALT-AP's selection if it has been
+-- heard lately (the selector only broadcasts while a panel is selected), else where it is now.
+function APR.cruiseAlt()
+    if APR.altSel and os.clock() - APR.altSelAt <= CFG.PROC.ALTAP_STALE then
+        return math.max(APR.altSel, NAV.haveFix and NAV.posY or APR.altSel)
+    end
+    return NAV.haveFix and NAV.posY or nil
 end
 
 -- What this approach COSTS from where the plan arrives, in METRES OF TRACK: the run-in to the
@@ -2818,186 +2978,265 @@ function APR.arrival(pts, b)
     return nil
 end
 
--- How much of this pattern the plan ALREADY ENDS WITH: walking back from the last en-route fix,
--- how many of them are the procedure's own fixes, in the procedure's own order, finishing at its
--- last one. Returns that count and the pattern index the run starts at (0, 0 when the plan's
--- tail is not a tail of the procedure -- a course that merely brushes one of its fixes on the
--- way past has flown none of it).
---
--- Being ON the procedure's fixes is not the same as FLYING the procedure, and missing that
--- distinction was the whole of the WAX bug. The auto-router's solved route to WAX ends
--- ..., DSWAE, KOBUL, WAUZA, WAX -- WAX_APPR1's last two fixes, in the right order -- which the
--- old "join at the last occurrence of the plan's final fix" rule read as "established, nothing
--- left to splice". It is not established: the leg in from DSWAE meets the procedure 71 deg
--- across its own track and the aircraft then had to reverse 156 deg at KOBUL to follow it. So
--- the run is only half the test; HOW the plan reaches it is the other half, and that is
--- APPR_JOIN_MAX_DEG, applied by both callers below.
-function APR.flownRun(cand, pts, n)
-    local f, run = cand.fixes, 0
-    local j = #f
-    while j >= 1 and n - 1 - run >= 1 and pts[n - 1 - run].name == f[j].name do
-        run, j = run + 1, j - 1
-    end
-    if run == 0 then return 0, 0 end
-    return run, j + 1
-end
-
--- Does the plan's last en-route fix belong to one of this site's published patterns? Asked only
--- after APR.established has said the plan is NOT flying that pattern -- and the two answers
--- together are what disqualifies the straight-in test below.
---
--- The straight-in test is an ANGLE, and an angle alone was the second half of the WAX bug.
--- WAX_APPR1's last leg, WAUZA -> WAX, is 514 m straight up the centreline, so the solved route
--- that reversed 156 deg at KOBUL to reach WAUZA nonetheless arrived "lined up" and the whole
--- procedure was skipped -- published minimum, missed approach and all. But LENGTHENING the test
--- (demand N metres of aligned run) would break the case it exists for from the other side: a
--- pilot pressing DIRECT WAX from 800 m out on the centreline is lined up and must be left alone.
--- The honest distinction is not how long the aligned run is, it is whether the plan is SITTING
--- ON a published procedure it has already been found not to be flying. If it is, the alignment
--- is an accident of the procedure's own geometry rather than a final approach, and it does not
--- get to veto the splice.
-function APR.onPattern(pts, n, cands)
-    if n < 2 then return false end
-    for _, c in ipairs(cands) do
-        if APR.hasFix(c, pts[n - 1].name) then return true end
-    end
-    return false
-end
-
--- APR.prep case 1: is the plan ALREADY FLYING one of these patterns? Returns the pattern and how
--- many of the plan's trailing fixes belong to it, or nil.
--- The run has to be ENTERED cleanly to count: at the pattern's published entry fix (nothing to
--- prove -- that is where the procedure starts), or, for a join further down it, within
--- APPR_JOIN_MAX_DEG on both the swing onto the run-in and the corner at the fix itself.
--- Cheapest of whatever qualifies, so a fix two of the field's procedures share does not resolve
--- by pairs() order.
-function APR.established(pts, n, site, cands, cap)
-    local best, bestCost, bestRun
-    for _, c in ipairs(cands) do
-        local run, j = APR.flownRun(c, pts, n)
-        if run > 0 then
-            local ax, az, ah = APR.arrival(pts, n - 1 - run)
-            if ax then
-                local cost, t1, t2 = APR.cost(c, site, ax, az, ah, j)
-                if (j == 1 or (t1 <= cap and t2 <= cap))
-                        and (not bestCost or cost < bestCost) then
-                    best, bestCost, bestRun = c, cost, run
-                end
+-- A facility of AERO to land at when no arrival decides it: pads (KIND "heli") by distance,
+-- strip ends by distance plus the turn onto the landing direction, charged as APR.cost charges
+-- a turn. nil if the aerodrome has none this aircraft may use.
+function APR.pickFacility(aero, pts, n, kind)
+    local ax, az, ah = APR.arrival(pts, n - 1)
+    local R = LG.APPR_SPEED * LG.APPR_SPEED / (DC.GRAVITY * math.tan(math.rad(DC.MAX_BANK_DEG)))
+    local best, bestCost
+    for name, l in pairs(LANDING) do
+        if l.aero == aero and APR.eligible(name) and (not kind or l.type == kind) then
+            local p = POINTS[name]
+            local dx, dz = p.x - (ax or p.x), p.z - (az or p.z)
+            local cost = math.sqrt(dx * dx + dz * dz)
+            local v = (l.type == "rwy") and resolveDirVec(l.dir)
+            if v and cost > 1e-3 then
+                cost = cost + LG.APPR_TURN_WEIGHT * R * math.abs(wrapPi(atan2(dx, dz) - atan2(v[1], v[2])))
+            end
+            if not bestCost or cost < bestCost or (cost == bestCost and name < best) then
+                best, bestCost = name, cost
             end
         end
     end
-    return best, bestRun
+    return best
 end
 
--- APR.prep case 3: CHOOSE a pattern and the fix to join it at. EVERY fix of every candidate is a
--- candidate join now, not just the published entry and not the old match-the-plan's-last-name
--- rule: index 1 is always allowed, any other only when the turn onto it stays inside
--- APPR_JOIN_MAX_DEG. That is what a real "direct to <fix>" clearance means, and it is both
--- halves of the answer at WAX -- arriving from the north the only clean join is the published
--- entry WAYCL (KOBUL wants 156 deg, WAUZA 150 deg, WAUZU 102 deg), so the whole procedure is
--- flown; arriving from ZTP in the west the run down from DOBUL meets KOBUL 13 deg off the
--- procedure's own track, so the aircraft joins there instead of flying 3 km back out to WAYCL
--- to do it properly. If no join is clean the published entry wins by default, which is the
--- conservative answer: fly the procedure as printed.
---
--- Each candidate is costed from where the plan arrives once ITS OWN trailing fixes are trimmed
--- off (APR.prep does the trimming; this only measures), which is why the arrival is recomputed
--- per candidate instead of being passed in. The trim here is deliberately broader than
--- APR.flownRun's -- ANY trailing fix belonging to the pattern goes, in order or not -- because
--- case 1 has already ruled that whatever is there is not being flown as the procedure, and
--- leaving it in would fly it twice.
--- Returns the pattern, the join index and the trim, or nil when the site publishes nothing.
-function APR.choose(pts, n, site, cands, cap)
-    local best, bestCost, bestFrom, bestRun
-    for _, c in ipairs(cands) do
-        local run = 0
-        while n - 1 - run >= 1 and APR.hasFix(c, pts[n - 1 - run].name) do run = run + 1 end
-        local ax, az, ah = APR.arrival(pts, n - 1 - run)
-        if ax then
-            for j = 1, #c.fixes do
-                if j == 1 or APR.inTrim(pts, n, run, c.fixes[j].name) then
-                    local cost, t1, t2 = APR.cost(c, site, ax, az, ah, j)
-                    if (j == 1 or (t1 <= cap and t2 <= cap))
-                            and (not bestCost or cost < bestCost) then
-                        best, bestCost, bestFrom, bestRun = c, cost, j, run
-                    end
-                end
+-- Record the arrival being flown: its name for the pilot, where in the plan it starts (APR.due
+-- arms from there), and the missed approach it published (LND.gaFor honours it).
+function APR.record(c, from)
+    NAV.apprName, NAV.apprFrom, NAV.apprAlt, NAV.apprGa = c.id, from, nil, c.ga
+end
+
+-- Along-plan distance from pts[i] to the end of the list.
+function APR.togo(pts, i)
+    local d = 0
+    for k = i, #pts - 1 do d = d + legLength(pts[k], pts[k + 1]) end
+    return d
+end
+
+-- The highest altitude the descent may be at pts[i]: the glidepath extended back to it, and
+-- every `alt<=` window after it extended back on the same slope.
+function APR.ceilAt(pts, i, gsTan, siteAlt)
+    local c, d = siteAlt + APR.togo(pts, i) * gsTan, 0
+    for k = i, #pts do
+        if k > i then d = d + legLength(pts[k - 1], pts[k]) end
+        if pts[k].hi then c = math.min(c, pts[k].hi + d * gsTan) end
+    end
+    return c
+end
+
+-- The same, live, from where the aircraft is: for LND.gaTick.
+function APR.ceilAhead(gsTan)
+    local pts, c = NAV.points, math.huge
+    local i = math.max(NAV.index, 1)
+    if not pts[i] then return c end
+    local d = math.sqrt((pts[i].x - NAV.posX) ^ 2 + (pts[i].z - NAV.posZ) ^ 2)
+    for k = i, #pts do
+        if k > i then d = d + legLength(pts[k - 1], pts[k]) end
+        if pts[k].hi then c = math.min(c, pts[k].hi + d * gsTan) end
+    end
+    return c
+end
+
+-- A circling loop as plan points: C01..Cnn and back over the owner, and its length.
+function APR.loopOf(owner)
+    local names = APR.CIRC[owner.name]
+    if not names then return nil end
+    local loop, prev, len = {}, owner, 0
+    for _, nm in ipairs(names) do
+        local p = POINTS[nm]
+        if p then
+            loop[#loop + 1] = nm
+            len = len + legLength(prev, p)
+            prev = p
+        end
+    end
+    if #loop == 0 then return nil end
+    loop[#loop + 1] = owner.name
+    return loop, len + legLength(prev, owner)
+end
+
+-- Insert LAPS copies of a loop after pts[i]; returns how many points went in.
+function APR.splice(pts, i, loop, laps)
+    local k = i
+    for _ = 1, laps do
+        for _, nm in ipairs(loop) do
+            k = k + 1
+            table.insert(pts, k, APR.pt(nm))
+        end
+    end
+    return k - i
+end
+
+-- CIRCLING, decided when the plan is built (not in flight): how many laps of each loop an
+-- ARRIVAL needs to get down from the altitude it will join at. One lap buys gsTan * loop length
+-- of descent at the glidepath's slope -- the same slope LND.gaTick will descend on -- so the
+-- count is exactly what makes the extended glidepath reach the joining altitude at the owner.
+-- Owners are done nearest-the-runway first, so a later loop's laps are already counted when an
+-- earlier owner asks how high it may be. Capped at CFG.PROC.MAX_LAPS.
+function APR.circleArr(pts, from)
+    local site, alt0 = NAV.landSite, APR.cruiseAlt()
+    if not (site and alt0) then return end
+    local gsTan = LND.gsTanFor(site)
+    for i = #pts - 1, from, -1 do
+        local o = pts[i]
+        if o.proc and APR.CIRC[o.name] then
+            local loop, len = APR.loopOf(o)
+            if loop and len > 1 then
+                local need = alt0 - APR.ceilAt(pts, i, gsTan, site.alt)
+                local laps = math.min(math.ceil(need / (gsTan * len)), CFG.PROC.MAX_LAPS)
+                if laps > 0 then APR.splice(pts, i, loop, laps) end
             end
         end
     end
-    return best, bestFrom, bestRun
 end
 
--- Is that name one of the fixes APR.choose just trimmed off the plan -- pts[n-run] .. pts[n-1]?
--- This is what keeps a mid-procedure join HONEST. A join anywhere but the published entry may
--- only be made at a fix the plan was ALREADY ROUTED THROUGH: it is then not a shortcut at all,
--- just the recognition that the network took the aircraft onto the procedure and there is no
--- sense flying back out to the entry to start again. Without the restriction the cheapest join
--- is always the LAST fix of the pattern, and every direct-to would truncate the procedure to its
--- final leg -- measured on the first cut of this change, DIRECT TMV from 12 km west collapsed
--- TMV_APPR1 from PDRNT,TAIMU,NATIO,KOCNI,TAIMU to a bare TAIMU. A direct-to has no plan to be
--- routed through anything, so it trims nothing and flies the procedure whole, as it always did.
-function APR.inTrim(pts, n, run, name)
-    for i = n - run, n - 1 do
-        if pts[i].name == name then return true end
+-- ...and for a DEPARTURE (pts[i0..i1] are its fixes, alt0 the field): climbing at
+-- CFG.PROC.CLIMB_GRAD from ORIGIN (the facility), enough laps at each owner that every `alt>=`
+-- after it can be met. Returns the new index of the departure's last fix.
+function APR.circleDep(pts, i0, i1, alt0, origin)
+    local G = CFG.PROC.CLIMB_GRAD
+    local i = i0
+    while i <= i1 do
+        local o = pts[i]
+        local loop, len = nil, 0
+        if o.proc and APR.CIRC[o.name] then loop, len = APR.loopOf(o) end
+        if loop and len > 1 then
+            local d = origin and legLength(origin, pts[i0]) or 0
+            for k = i0, i - 1 do d = d + legLength(pts[k], pts[k + 1]) end
+            local exp, need, dk = alt0 + G * d, 0, 0
+            for k = i + 1, i1 do
+                dk = dk + legLength(pts[k - 1], pts[k])
+                if pts[k].lo then need = math.max(need, pts[k].lo - (exp + G * dk)) end
+            end
+            local laps = math.min(math.ceil(need / (G * len)), CFG.PROC.MAX_LAPS)
+            if laps > 0 then
+                local added = APR.splice(pts, i, loop, laps)
+                i, i1 = i + added, i1 + added
+            end
+        end
+        i = i + 1
     end
-    return false
+    return i1
 end
 
--- Does this pattern contain a fix of that name? (A pattern is a handful of fixes, so a scan is
--- the whole of it; a name-keyed set per candidate would cost a table per plan for nothing.)
-function APR.hasFix(cand, name)
-    for _, f in ipairs(cand.fixes) do
-        if f.name == name then return true end
+-- CHOOSE an arrival and the fix to join it at, splice it in, and (for an aerodrome
+-- destination) make its facility the landing site. Every fix up to the IAF is a candidate join;
+-- APR.cost decides, and a join anywhere but the first fix must pass APPR_JOIN_MAX_DEG on both
+-- turns -- a "direct to <fix>" that doubles back on the procedure is not a join.
+function APR.join(pts, cands, aero)
+    local n = #pts
+    local cap = math.rad(LG.APPR_JOIN_MAX_DEG)
+    local ax, az, ah = APR.arrival(pts, n - 1)
+    if not ax then return false end
+    local best, bestCost, from
+    for _, c in ipairs(cands) do
+        local site = POINTS[c.fac]
+        for j = 1, c.iaf do
+            local cost, t1, t2 = APR.cost(c, site, ax, az, ah, j)
+            if (j == 1 or (t1 <= cap and t2 <= cap)) and (not bestCost or cost < bestCost) then
+                best, bestCost, from = c, cost, j
+            end
+        end
     end
-    return false
+    if not best then return false end
+    -- Peel back any en-route fix the plan would otherwise turn back to before the join (the
+    -- WAX fix, 2026-08-26): a fix whose run to the join point swings more than the cap.
+    local jx, jz = best.fixes[from].x, best.fixes[from].z
+    while n >= 2 do
+        local bx, bz, bh = APR.arrival(pts, n - 1)
+        if not bh then break end
+        local ox, oz = jx - bx, jz - bz
+        if ox * ox + oz * oz <= 1e-6
+                or math.abs(wrapPi(atan2(ox, oz) - bh)) <= cap then break end
+        table.remove(pts, n - 1)
+        n = n - 1
+    end
+    if aero then
+        pts[n] = APR.pt(best.fac)
+        APR.setSite(best.fac)
+    end
+    local k = 0
+    for j = from, #best.fixes do
+        table.insert(pts, n + k, APR.pt(best.fixes[j].name))
+        k = k + 1
+    end
+    -- The procedure is flown from its first fix even when the aircraft is already inside the
+    -- path corridor beside a later leg (NAV.fromStart / PLAN.onPath).
+    if k > 0 then NAV.fromStart = true end
+    APR.record(best, n)
+    APR.circleArr(pts, n)
+    return true
 end
 
--- PLAN TIME: give a landing destination its published approach. Mirrors LND.rwyPrep exactly --
--- same contract, same call sites, same reasons: it MUTATES pts, so it runs AFTER setLandFinal
--- (it has to know we mean to land, and where) and BEFORE PLAN.build and the choice of waypoint
--- index, both of which must be built over the fixes it inserts. It runs before rwyPrep too, so
--- the straight-in FINAL fix ends up on the approach's last leg and not the other way round.
--- One more ordering rule, and the one that is easy to break by tidying: it must run AFTER the
--- caller has assigned NAV.fromStart, because splicing a pattern in OVERRIDES it (see below).
---
--- Three cases, tested in this order, and the order IS the fix for the WAX bug:
---
---   1. ALREADY FLYING ONE (APR.established). The plan's tail is a tail of a published pattern
---      AND it arrives along the pattern rather than merely at a fix of it. Courses are built
---      out of the same fixes the procedures are, so this is ordinary rather than exceptional --
---      TMU-WAX and BZR-WAX both end with WAX_APPR1 spelled out. Nothing is spliced, but the
---      pattern is RECORDED: the published minimum and the missed approach are properties of the
---      procedure, not of whoever assembled the point list, and until now the straight-in test
---      threw them away along with the splice, so those two courses flew the procedure at cruise
---      height with no missed approach attached.
---   2. ALREADY STRAIGHT IN (APPR_STRAIGHT_IN_DEG). Not on a pattern, but arriving down the
---      centreline. Leave it alone: a plan lined up on the runway must not be turned away from
---      it. Case 1 running FIRST is what makes this safe -- see APR.onPattern.
---   3. OTHERWISE, CHOOSE ONE (APR.choose). Trim off whatever tail of the chosen pattern the plan
---      had blundered onto -- case 1 has already found that tail is not actually being flown as
---      the procedure -- and splice the pattern in from the fix it is joined at.
+-- PLAN TIME, for every plan that lands: resolve an AERODROME destination to a facility, and
+-- give the landing its arrival. Runs after setLandFinal and before LND.rwyPrep / PLAN.build,
+-- because it MUTATES pts (the arrival's fixes, its circling laps, and for an aerodrome the last
+-- point itself becomes the facility).
+--   aerodrome: a pad if this airframe prefers one (CFG.PROC.PREFER_PAD -- a VTOL used to land on
+--     the TMU pad when it flew "to TMU", and still does) and only arrivals ending at a pad; else
+--     the cheapest arrival among all its facilities; else, with none published, the facility
+--     that suits the arrival direction best (APR.pickFacility) flown direct.
+--   facility: (1) a route that already NAMES the arrival (course.db) is recorded, not re-chosen;
+--     (2) a plan already lined up on the runway is left alone (APPR_STRAIGHT_IN_DEG); (3) else
+--     the cheapest arrival to that facility.
 function APR.prep(pts)
     NAV.apprName, NAV.apprFrom, NAV.apprAlt, NAV.apprGa = nil, nil, nil, nil
-    if not (LG.APPR_ENABLE and NAV.landAtEnd and NAV.landSite) then return end
-    local n, site = #pts, pts[#pts]
-    local cands = APR.forSite(site.name)
-    if #cands == 0 then return end
-    local cap = math.rad(LG.APPR_JOIN_MAX_DEG)
+    local aero = NAV.landAero
+    NAV.landAero = nil
+    if not NAV.landAtEnd then return end
+    local n = #pts
 
-    -- (1) Already flying one: record it and change nothing.
-    local best, run = APR.established(pts, n, site, cands, cap)
-    if best then
-        NAV.apprName, NAV.apprFrom = best.id, n - run
-        NAV.apprAlt, NAV.apprGa    = best.alt, best.ga
+    if aero then
+        local cands = LG.APPR_ENABLE and APR.arrivals(aero) or {}
+        local pad = CFG.PROC.PREFER_PAD and APR.pickFacility(aero, pts, n, "heli")
+        if pad then
+            local onPads = {}
+            for _, c in ipairs(cands) do
+                if LANDING[c.fac].type == "heli" then onPads[#onPads + 1] = c end
+            end
+            cands = onPads
+            if #cands == 0 then
+                pts[n] = APR.pt(pad)
+                APR.setSite(pad)
+                return
+            end
+        end
+        if #cands > 0 and APR.join(pts, cands, aero) then return end
+        local f = APR.pickFacility(aero, pts, n)
+        if not f then
+            NAV.landAtEnd = false      -- nothing this airframe may land on: fly there and hold
+            return
+        end
+        pts[n] = APR.pt(f)
+        APR.setSite(f)
         return
     end
 
-    -- (2) Already lined up -- and not merely sitting on a fix of a pattern case 1 has just
-    -- rejected (APR.onPattern). Then this plan IS the approach; leave it alone.
+    if not (LG.APPR_ENABLE and NAV.landSite) then return end
+    local cands = APR.arrivals(NAV.landSite.name)
+    if #cands == 0 then return end
+
+    -- (1) the route spliced one in already (course.db names it): record it, and its circling.
+    local last = pts[n - 1]
+    if last and last.proc then
+        for _, c in ipairs(cands) do
+            if c.id == last.proc then
+                local i = n - 1
+                while i > 1 and pts[i - 1].proc == c.id do i = i - 1 end
+                APR.record(c, i)
+                APR.circleArr(pts, i)
+                return
+            end
+        end
+    end
+
+    -- (2) already straight in: a plan lined up on the runway must not be turned away from it.
     local v = resolveDirVec(NAV.landSite.dir)
-    if v and not APR.onPattern(pts, n, cands) then
+    if v and NAV.landSite.type == "rwy" then
         local px, pz = APR.arrival(pts, n - 1)
+        local site = pts[n]
         local lx, lz = site.x - (px or site.x), site.z - (pz or site.z)
         local ll = math.sqrt(lx * lx + lz * lz)
         if px and ll > 1e-6 and (lx / ll * v[1] + lz / ll * v[2])
@@ -3006,62 +3245,17 @@ function APR.prep(pts)
         end
     end
 
-    -- (3) Choose a pattern and where to join it, then trim and splice.
-    local from
-    best, from, run = APR.choose(pts, n, site, cands, cap)
-    if not best then return end
-    for _ = 1, run do
-        table.remove(pts, n - 1)
-        n = n - 1
-    end
-    -- ...and then peel back any en-route fix left standing BEHIND the join. Everything before
-    -- the pattern was routed to the DESTINATION, so the plan's last fixes can exist only to
-    -- reach the aerodrome from a side the procedure does not use, and once the procedure goes in
-    -- ahead of them they are an out-and-back. Measured on the auto-router's TMU -> WAX: the
-    -- graph reaches WAX through QATON, DSWAE, KOBUL, and splicing WAX_APPR1 in at WAYCL turns
-    -- the DSWAE that only ever existed to get to KOBUL into a 131 deg reversal -- the very
-    -- hairpin this change removes from KOBUL, moved one fix up the plan. So a fix whose corner
-    -- into the join is sharper than a join is allowed to be goes, one at a time, re-testing as
-    -- the plan shortens: TMU -> WAX ends ..., DSRET, QATON, WAYCL, ... on the published leg the
-    -- courses already use, and WAU -> WAX keeps its DSWAE, which turns only 48 deg.
-    local jx, jz = best.fixes[from].x, best.fixes[from].z
-    while n >= 2 do
-        local ax, az, ah = APR.arrival(pts, n - 1)
-        if not ah then break end
-        local ox, oz = jx - ax, jz - az
-        if ox * ox + oz * oz <= 1e-6
-                or math.abs(wrapPi(atan2(ox, oz) - ah)) <= cap then break end
-        table.remove(pts, n - 1)
-        n = n - 1
-    end
-    local k = 0
-    for j = from, #best.fixes do
-        table.insert(pts, n + k, best.fixes[j])
-        k = k + 1
-    end
-    -- A spliced pattern must be flown FROM ITS JOIN FIX, never located on by projection. It has
-    -- the same shape as a go-around circuit -- it starts behind the aeroplane and wraps round the
-    -- aerodrome the aircraft is already near -- so finding ourselves on it by nearest-sample
-    -- would put us at the END of it and report the whole published procedure as already flown.
-    -- (Measured: a LAND TMA commanded from over TMU sits ~300 m off the TMA_APPR2 legs, inside
-    -- DC.PASS_CORRIDOR, and without this the FMS skipped the procedure and engaged the approach
-    -- 186 m above the glidepath.) Cleared again the moment the first fix is genuinely reached,
-    -- exactly as for a go-around -- see NAV.fromStart and PLAN.onPath.
-    if k > 0 then NAV.fromStart = true end
-    NAV.apprName, NAV.apprFrom = best.id, n
-    NAV.apprAlt, NAV.apprGa    = best.alt, best.ga
+    -- (3) choose one.
+    APR.join(pts, cands, nil)
 end
 
--- ENTER the pattern. From here the FMS owns the vertical channel and flies the published
--- minimum, in exactly the way a go-around circuit is flown -- LND.ga is that flag, and
--- LND.gaTick's waypoint branch is that profile (hold the minimum, then ride the glidepath in).
--- Armed by the DISTANCE STILL TO FLY and not merely by reaching the pattern's first fix,
--- because a DIRECT-TO's plan is nothing BUT the pattern: without the distance test such a
--- landing would be flown at the published minimum, at approach speed, from wherever in the
--- world it was commanded. See LG.APPR_ARM_M.
+-- ENTER the arrival. From here the FMS owns the vertical channel and flies LND.gaTick's
+-- waypoint branch with the arrival's constraints (LND.appr). It holds the altitude it JOINED at
+-- -- ALT-AP's selection, which is where the aircraft was going -- until the glidepath or a
+-- window ahead brings it down.
 function APR.arm()
     LND.appr, LND.ga, LND.gaWp = true, true, true
-    LND.gaAlt    = NAV.apprAlt
+    LND.gaAlt    = APR.cruiseAlt() or NAV.posY
     LND.siteAlt  = NAV.landSite.alt   -- gaTick measures the glidepath from the FIELD. On a real
                                       -- go-around engageAutoland had already set this; entering
                                       -- an approach happens BEFORE any landing engages, so it
@@ -3069,13 +3263,16 @@ function APR.arm()
     LND.vertHold = false
 end
 
--- Should it arm this tick? Kept beside APR.arm rather than inline in navTick so the whole
--- decision reads in one place. Never while a landing or a go-around already owns the vertical.
+-- Should it arm this tick? Once the arrival is UNDER WAY -- past its first fix, so a circling
+-- loop or an `alt<=` early in it is flown by the FMS -- or within APPR_ARM_M of the field,
+-- whichever comes first. Not at the mere join: a DIRECT-TO's plan is nothing but the arrival,
+-- and arming there would take the vertical (and terrain avoidance with it) for the whole
+-- cruise. Never while a landing or a go-around already owns the vertical.
 function APR.due()
     return LG.APPR_ENABLE and NAV.active and NAV.apprFrom ~= nil and NAV.landSite ~= nil
         and not (LND.appr or LND.ga or LND.active)
         and NAV.index >= NAV.apprFrom
-        and LND.gaRemaining() <= LG.APPR_ARM_M
+        and (NAV.index > NAV.apprFrom or LND.gaRemaining() <= LG.APPR_ARM_M)
 end
 
 -- Lay out the runway and size the approach, once, at engagement.
@@ -3451,12 +3648,18 @@ end
 -- Snapshot the landing site for the plan's final point, if it is one and we mean to
 -- land there. Taken once, at plan-set time, so editing landing.db mid-flight cannot
 -- retarget a landing already under way -- the same reason NAV.points is a snapshot.
+-- An AERODROME (a three-letter point with facilities) is a destination too: landAtEnd is set,
+-- landSite stays nil, and APR.prep -- which every caller runs next -- resolves it to a pad or a
+-- strip end and snapshots that. NAV.landAero carries the name across and is cleared there.
 local function setLandFinal(finalName, wantLand)
+    NAV.landAero = nil
     if wantLand and isLandingSite(finalName) then
-        local li = LANDING[finalName]
         NAV.landAtEnd = true
-        NAV.landSite  = { name = finalName, dir = li.dir, alt = li.alt, type = li.type,
-                          rwyLen = li.rwyLen }
+        APR.setSite(finalName)
+    elseif wantLand and APR.isAerodrome(finalName) then
+        NAV.landAtEnd = true
+        NAV.landSite  = nil
+        NAV.landAero  = finalName
     else
         NAV.landAtEnd = false
         NAV.landSite  = nil
@@ -3490,7 +3693,7 @@ local function setDirectTo(name, landAtEnd)
     NAV.cmdSpeed   = math.min(NAV.cmdSpeed, NAV.groundSpeed)
     NAV.fromStart  = false    -- ...and joins the plan wherever it already is
     NAV.planName = landAtEnd and "LAND" or "DIRECT"
-    local pts = {{name = p.name, x = p.x, z = p.z, kind = p.kind}}
+    local pts = {APR.pt(p.name)}
     -- The landing site is snapshotted BEFORE the plan is built, because a runway destination
     -- adds a straight-in final leg to the point list that the path planner and the waypoint
     -- index must both be built over (LND.rwyPrep) -- and, ahead of that, a published approach
@@ -3662,12 +3865,21 @@ end
 -- Departures are flown only in a direction landing.db PUBLISHES: a record is the statement that
 -- this strip is used this way, and a strip used both ways publishes both ends (TMA/TMV,
 -- NUS/NUN). Both ends are candidates wherever the aircraft stands on a strip published twice.
-function DEP.candidate(name, li, thr, resume)
+function DEP.candidate(name, li, thr, resume, sid)
     local D = CFG.DEP
     local v = resolveDirVec(li.dir)
     local ux, uz, len = v[1], v[2], li.rwyLen
     local on, s0 = DEP.onStrip(NAV.posX, NAV.posZ, thr.x, thr.z, ux, uz, len)
-    if not on or math.abs(NAV.posY - li.alt) > D.GROUND_AGL then return nil end
+    if not on then
+        DEP.why = string.format("not on it (along %.0f of %.0f m, off centreline %.0f m)", s0,
+            len, math.abs(ux * (NAV.posZ - thr.z) - uz * (NAV.posX - thr.x)))
+        return nil
+    end
+    if math.abs(NAV.posY - li.alt) > D.GROUND_AGL then
+        DEP.why = string.format("not on the ground (y %.1f, strip %d, GROUND_AGL %.1f)", NAV.posY,
+            li.alt, D.GROUND_AGL)
+        return nil
+    end
     local hdg = atan2(ux, uz)
     -- WHERE TO LINE UP. Where it stands, if there is room ahead to reach VR short of the last
     -- RWY_STOP_MARGIN metres; otherwise BACKTRACK to the threshold and take the whole strip.
@@ -3684,26 +3896,41 @@ function DEP.candidate(name, li, thr, resume)
     -- first and then stepped past -- stepping on from a join at the aerodrome's own threshold
     -- lands on whatever follows it in the list, which can be the far side of the field.
     local ex, ez = thr.x + ux * len, thr.z + uz * len
-    local pts = NAV.points
+    local pts, sidN, apprFrom = NAV.points, nil, NAV.apprFrom
+    if sid then
+        -- A DEPARTURE PROCEDURE: its fixes (with any circling laps) then the route from wherever
+        -- the procedure's end joins it. Its first fix is the first fix flown -- never "resumed"
+        -- past.
+        pts, sidN, apprFrom = DEP.withSid(sid, li.alt)
+        resume = false
+    end
+    -- "At the aerodrome" is the strip itself, and (airways format) any point that IS this
+    -- aerodrome -- its reference point or another of its facilities, which a route from TMU
+    -- starts at and which may sit beside the strip rather than on it.
+    local function here(p)
+        return DEP.onStrip(p.x, p.z, thr.x, thr.z, ux, uz, len)
+            or (li.aero ~= nil and not p.proc and APR.aeroOf(p.name) == li.aero)
+    end
     local off, map = {}, {}
     for i, p in ipairs(pts) do
-        if not DEP.onStrip(p.x, p.z, thr.x, thr.z, ux, uz, len) then
+        if not here(p) then
             off[#off + 1], map[#off + 1] = p, i
         end
     end
-    if #off == 0 then return nil end
+    if #off == 0 then DEP.why = "every point of the plan is at this aerodrome" return nil end
     local k
     if resume then
         k = map[bestResumeIndex(off, ex, ez, hdg)]
     else
         k = 1
-        while DEP.onStrip(pts[k].x, pts[k].z, thr.x, thr.z, ux, uz, len) do k = k + 1 end
+        while here(pts[k]) do k = k + 1 end
     end
     local P = pts[k]
     local R = math.max(D.SPEED * D.SPEED / (DC.GRAVITY * math.tan(math.rad(DC.MAX_BANK_DEG))),
         DC.MIN_RADIUS)
     local c = { name = name, thrX = thr.x, thrZ = thr.z, ux = ux, uz = uz, hdg = hdg,
-                len = len, alt = li.alt, luS = luS, back = back, rotS = rotS, k = k, R = R }
+                len = len, alt = li.alt, luS = luS, back = back, rotS = rotS, k = k, R = R,
+                pts = pts, sidN = sidN, apprFrom = apprFrom, sid = sid and sid.id }
     -- THE TURN OFF THE RUNWAY, two ways, the first preferred:
     --  (1) TURN TOWARDS THE FIX AND FLY AT IT, and let the en-route planner round the fix
     --      itself, at the speed it is reached at. A first fix kilometres out is a fix like any
@@ -3724,11 +3951,12 @@ function DEP.candidate(name, li, thr, resume)
     elseif Pn then
         c.th  = outH
         c.run = GA.bestRun(ex, ez, hdg, P.x, P.z, c.th, R, lo, hi)
-        if not c.run then return nil end
+        if not c.run then DEP.why = "no straight run fits before the join" return nil end
         local p = GA.dubins(ex + ux * c.run, ez + uz * c.run, hdg, P.x, P.z, c.th, R)
-        if not p then return nil end
+        if not p then DEP.why = "no turn-straight-turn join to " .. tostring(P.name) return nil end
         join = p.len
     else
+        DEP.why = "first fix " .. tostring(P.name) .. " is the last and no direct turn reaches it"
         return nil
     end
     -- In metres: the backtrack (weighted -- taxiing is slow), the runway still to run, the
@@ -3746,7 +3974,7 @@ end
 -- lookup (carrot, speed, course, which fix is behind us, the PLAN view) is served off one path.
 -- False, with nothing touched, if the join cannot be laid (the caller then plans as before).
 function DEP.install(c)
-    local pts = NAV.points
+    local pts = c.pts
     local P   = pts[c.k]
     local luX, luZ = c.thrX + c.ux * c.luS, c.thrZ + c.uz * c.luS
     local out = {{x = luX, z = luZ, hdg = c.hdg, kappa = 0, s = 0}}
@@ -3791,17 +4019,22 @@ function DEP.install(c)
             or SPEED_FULL
     end
     limits[1] = 0
+    local np = {}
+    for _, p in ipairs(lead) do np[#np + 1] = p end
+    for _, p in ipairs(sub) do np[#np + 1] = p end
+    PLAN.capLimits(np, wpS, out, limits)       -- a SID's `spd<=` (np and wpS are aligned)
     PLAN.bakeSpeedProfile(out, limits, DC.BRAKE_DECEL, DC.ACCEL_MAX, DC.FINAL_ARRIVE_SPEED)
     PLAN.applyArriveBrake(out, DC.ARRIVE_DECEL, DC.FINAL_ARRIVE_SPEED)
     PLAN.samples, PLAN.wpS, PLAN.totalLen = out, wpS, out[#out].s
     PLAN.cursor, PLAN.lastX, PLAN.lastZ, PLAN.lastS, PLAN.lastD2 = 1, nil, nil, 0, math.huge
 
-    local np = {}
-    for _, p in ipairs(lead) do np[#np + 1] = p end
-    for _, p in ipairs(sub) do np[#np + 1] = p end
     -- The spliced approach's index follows its PATTERN into the new list (see collapseReversals
     -- for why it must): shifted by the fixes dropped ahead of the join and the ones added.
-    if NAV.apprFrom then NAV.apprFrom = nSyn + math.max(NAV.apprFrom - c.k, 0) + 1 end
+    -- (c.apprFrom is NAV.apprFrom already mapped into c.pts when a SID was spliced ahead.)
+    NAV.apprFrom = c.apprFrom and (nSyn + math.max(c.apprFrom - c.k, 0) + 1) or nil
+    if not NAV.apprFrom then NAV.apprName, NAV.apprGa = nil, nil end
+    DEP.sid     = c.sid
+    DEP.sidLast = c.sidN and (nSyn + c.sidN - c.k + 1) or nil
     NAV.points, NAV.index = np, 1
     NAV.aligning, NAV.fromStart = false, false   -- the departure lines the nose up itself
 
@@ -3820,20 +4053,169 @@ end
 -- reported AIRBORNE by a live squat switch (a hover a metre over the runway is not a take-off).
 -- Every published direction of every strip the aircraft stands on is costed and the cheapest
 -- installed.
+-- The departure a plan STARTS WITH, if it names one (course.db `WAX-BZR=WAX,WAXDA,...`): past the
+-- leading points that are the aerodrome itself, the first fix is a departure's FIRST fix. Only
+-- that counts. A departure's fixes further down a plan are not it naming how to leave here --
+-- the auto-router walks the course graph both ways, and found its way INTO WAX backwards down
+-- WAXDA (2026-12-02: Scout parked on TMU18, "to WAX" -> TMU18,...,QATON,WAXDA05..01,WAX). Taking
+-- that for a named departure ruled out every strip but WAX's, and Scout lifted straight off TMU's
+-- runway instead of running it.
+function DEP.namedDep(pts)
+    local i = 1
+    while pts[i] and not pts[i].proc and APR.aeroOf(pts[i].name) do i = i + 1 end
+    local p = pts[i]
+    local l = p and p.proc and LANDING[p.proc]
+    if l and l.type == "dep" and l.fixes and l.fixes[1] == p.name then return l, p.proc end
+    return nil
+end
+
 function DEP.plan(resume)
     local D = CFG.DEP
-    if not (D.ENABLE and NAV.haveFix and NAV.haveHeading) then return false end
-    if NAV.groundSpeed > D.MAX_GS then return false end
-    if TD.fresh() and not TD.signal then return false end
+    DEP.log(string.format("COMMIT %s  pos %.1f,%.1f y %.1f hdg %.0f gs %.2f  fix %s hdg %s  td %s/%s",
+        tostring(NAV.planName), NAV.posX or 0, NAV.posZ or 0, NAV.posY or 0,
+        math.deg(NAV.heading or 0) % 360, NAV.groundSpeed or -1, tostring(NAV.haveFix),
+        tostring(NAV.haveHeading), TD.fresh() and "fresh" or "stale", tostring(TD.signal)))
+    if not (D.ENABLE and NAV.haveFix and NAV.haveHeading) then
+        DEP.log("  no departure: ENABLE/fix/heading missing") return false
+    end
+    if NAV.groundSpeed > D.MAX_GS then
+        DEP.log(string.format("  no departure: moving (gs %.2f > MAX_GS %.1f)", NAV.groundSpeed, D.MAX_GS))
+        return false
+    end
+    if TD.fresh() and not TD.signal then
+        if D.SQUAT_VETO then
+            DEP.log("  no departure: the squat switch says airborne") return false
+        end
+        DEP.log("  squat switch says airborne; SQUAT_VETO false -- height and speed decide")
+    end
+    -- A route that already NAMES a departure (course.db) has its fixes in the plan: only that
+    -- departure's strip end is flown, and nothing is spliced.
+    local named, namedId = DEP.namedDep(NAV.points)
+    -- ...and it is flown from its first fix, as a spliced one is: never "resumed" past.
+    if named then resume = false end
     local best
     for name, li in pairs(LANDING) do
         local thr = POINTS[name]
         if thr and LND.rwyUsable(li) then
-            local c = DEP.candidate(name, li, thr, resume)
-            if c and (not best or c.cost < best.cost) then best = c end
+            local sids = named and {} or APR.departures(name)
+            if named then
+                if named.fac == name then sids = {false} end
+            elseif #sids == 0 and #APR.departures(li.other or "") == 0 then
+                -- this STRIP publishes no departure at either end: either end, as before
+                sids = {false}
+            end
+            -- (a strip that publishes a departure only at its OTHER end is flown that way only:
+            -- the procedure decides which end of a strip is used, landing or leaving)
+            if #sids == 0 and (thr.x - NAV.posX) ^ 2 + (thr.z - NAV.posZ) ^ 2 < 1e6 then
+                DEP.log("  " .. name .. ": skipped, " .. (named and ("the plan names " .. tostring(namedId)
+                    .. " (from " .. tostring(named.fac) .. ")") or "its strip departs from the other end only"))
+            end
+            for _, sid in ipairs(sids) do
+                DEP.why = nil
+                local c = DEP.candidate(name, li, thr, resume, sid or nil)
+                DEP.log(string.format("  %s%s: %s", name, sid and (" via " .. sid.id) or "",
+                    c and string.format("candidate, cost %.0f", c.cost) or ("rejected - " .. tostring(DEP.why))))
+                if c and named then
+                    -- The named departure's fixes are already in the plan; it still gets the
+                    -- departure's VERTICAL (DEP.sidTick: its alt>= climbs), which needs to know
+                    -- where it ends. Without this a route naming its departure flew the runway
+                    -- and then handed the climb to ALT-AP at CLIMB_AGL.
+                    for i, p in ipairs(c.pts) do if p.proc == namedId then c.sidN = i end end
+                    c.sid = c.sidN and namedId or nil
+                end
+                if c and (not best or c.cost < best.cost) then best = c end
+            end
         end
     end
-    return best ~= nil and DEP.install(best)
+    if not best then DEP.log("  no runway departure") return false end
+    local ok = DEP.install(best)
+    DEP.log("  installed " .. best.name .. (best.sid and (" via " .. best.sid) or "") .. ": " .. tostring(ok)
+        .. "  phase " .. tostring(DEP.phase))
+    return ok
+end
+
+-- THE DEPARTURE LOG (2026-12-02): every plan commit's departure decision and every ground-run
+-- phase change, appended to DEP.LOG_FILE on this computer's disk -- so "it did not run the
+-- runway" can be answered from the file instead of from the pilot's memory of a screen. Capped
+-- at DEP.LOG_MAX bytes: past it the file starts again.
+DEP.LOG_FILE, DEP.LOG_MAX = "deplog.txt", 16384
+function DEP.log(line)
+    pcall(function()
+        local mode = (fs.exists(DEP.LOG_FILE) and fs.getSize(DEP.LOG_FILE) > DEP.LOG_MAX) and "w" or "a"
+        local f = io.open(DEP.LOG_FILE, mode)
+        if not f then return end
+        f:write(string.format("%9.2f %s\n", os.clock(), line))
+        f:close()
+    end)
+end
+
+-- A departure's fixes (with circling laps sized from the field, ALT0) followed by the route from
+-- where its last fix joins it -- the route's own leading points at this aerodrome dropped, and
+-- the join chosen as RESUME chooses one, from the procedure's last fix on its last leg's
+-- heading. Returns the list, the index of the last departure fix in it, and NAV.apprFrom
+-- mapped into it (nil if the arrival was cut off by the join).
+function DEP.withSid(sid, alt0)
+    local route, aero = NAV.points, sid.fac:sub(1, 3)
+    local i0 = 1
+    while route[i0] and APR.aeroOf(route[i0].name) == aero and not route[i0].proc do i0 = i0 + 1 end
+    local pts = {}
+    for i, f in ipairs(sid.fixes) do pts[i] = APR.pt(f.name) end
+    local nSid = APR.circleDep(pts, 1, #pts, alt0, POINTS[sid.fac])
+    local last, prev = pts[nSid], pts[nSid - 1] or POINTS[sid.fac]
+    local h
+    if prev and (last.x - prev.x) ^ 2 + (last.z - prev.z) ^ 2 > 1e-6 then
+        h = atan2(last.x - prev.x, last.z - prev.z)
+    end
+    local tail = {}
+    for i = i0, #route do tail[#tail + 1] = route[i] end
+    local j = (#tail > 0) and bestResumeIndex(tail, last.x, last.z, h) or 1
+    for i = j, #tail do pts[#pts + 1] = tail[i] end
+    local af, jr = NAV.apprFrom, i0 + j - 1
+    if af then af = (af >= jr) and (af - jr + 1 + nSid) or nil end
+    -- The procedure's seam with the route can reverse like any other (TODO 2: a reversal still
+    -- kills the planner), so it goes through the same pre-pass every plan does. It moves
+    -- NAV.apprFrom itself; borrow it for the call and give the real one back.
+    local keep = NAV.apprFrom
+    NAV.apprFrom = af
+    collapseReversals(pts)
+    af, NAV.apprFrom = NAV.apprFrom, keep
+    nSid = 0
+    for i, p in ipairs(pts) do if p.proc == sid.id then nSid = i end end
+    if nSid == 0 then nSid = nil end
+    return pts, nSid, af
+end
+
+-- A DEPARTURE FROM A PAD: no ground run, so nothing of DEP.candidate applies -- only the
+-- procedure. If the aircraft is parked (MAX_GS, GROUND_AGL) within CFG.PROC.PAD_DEP_R of a pad
+-- that publishes departures, splice the cheapest (its length plus the route left after its
+-- join) ahead of the plan, and hold the vertical through it (SIDREADY -> SID).
+function DEP.padPlan()
+    local D = CFG.DEP
+    if not (NAV.haveFix and NAV.groundSpeed <= D.MAX_GS) then return false end
+    if DEP.namedDep(NAV.points) then return false end      -- the route names its own
+    local best, bestCost, bestN, bestAf, bestAlt
+    for name, li in pairs(LANDING) do
+        local pad = POINTS[name]
+        if li.type == "heli" and pad
+                and (pad.x - NAV.posX) ^ 2 + (pad.z - NAV.posZ) ^ 2 <= CFG.PROC.PAD_DEP_R ^ 2
+                and math.abs(NAV.posY - li.alt) <= D.GROUND_AGL then
+            for _, sid in ipairs(APR.departures(name)) do
+                local pts, n, af = DEP.withSid(sid, li.alt)
+                local cost = legLength(pad, pts[1]) + APR.togo(pts, 1)
+                if not bestCost or cost < bestCost then
+                    best, bestCost, bestN, bestAf, bestAlt = pts, cost, n, af, li.alt
+                    DEP.sid = sid.id
+                end
+            end
+        end
+    end
+    if not best then return false end
+    NAV.points, NAV.index = best, 1
+    NAV.apprFrom = bestAf
+    if not bestAf then NAV.apprName, NAV.apprGa = nil, nil end
+    DEP.sidLast, DEP.alt, DEP.vs = bestN, bestAlt, 0
+    DEP.phase = "SIDREADY"
+    return true
 end
 
 -- The HEAD of every plan commit (setDirectTo, setRoute, RTR.setSolvedRoute): was the vertical
@@ -3855,7 +4237,9 @@ end
 -- the channel straight over instead: a cancel would only release it for a tick -- ALT-AP
 -- restored, the lift opening -- before `landed` pinned it down again.
 function DEP.commit(owned, resume)
+    DEP.sid, DEP.sidLast = nil, nil
     if DEP.plan(resume) then return end
+    DEP.padPlan()
     PLAN.build(NAV.points)
     if owned then rednet.broadcast({ cmd = "cancel" }, AUTOLAND_PROTOCOL) end
 end
@@ -3964,7 +4348,11 @@ function DEP.tick()
         end
     end
     NAV.cmdSpeed = DEP.cmd     -- so the HSI's CMD reads the roll
-    if DEP.phase ~= p then broadcastCurrent() end   -- a phase change goes out at once
+    if DEP.phase ~= p then
+        broadcastCurrent()   -- a phase change goes out at once
+        DEP.log(string.format("  %s -> %s  pos %.1f,%.1f y %.1f gs %.2f apnav %s", p, DEP.phase,
+            NAV.posX, NAV.posZ, NAV.posY, NAV.groundSpeed, tostring(redstone.getInput(CFG.APSWITCH.SIDE))))
+    end
 end
 
 -- THE CLIMB-OUT's vertical, once per navTick while the route machinery flies the path: hold the
@@ -3973,16 +4361,57 @@ end
 -- autoland channel is live the UAC counts the navigation as the autopilot's, MANCON and all.
 function DEP.climbTick()
     DEP.agl = NAV.posY - DEP.alt
-    if not redstone.getInput(CFG.APSWITCH.SIDE) or DEP.agl >= CFG.DEP.CLIMB_AGL then
+    if not redstone.getInput(CFG.APSWITCH.SIDE) then
         DEP.finish("cancel")
+    elseif DEP.agl >= CFG.DEP.CLIMB_AGL then
+        -- Out of the climb-out. A departure PROCEDURE keeps the vertical through its fixes;
+        -- otherwise ALT-AP takes it back here, as it always has.
+        if DEP.sidLast and NAV.index <= DEP.sidLast then
+            DEP.phase = "SID"
+            DEP.sidTick()
+        else
+            DEP.finish("cancel")
+        end
     end
+end
+
+-- The vertical through a DEPARTURE PROCEDURE: climb to the highest `alt>=` still ahead in it
+-- (at least CLIMB_AGL over the field, and ALT-AP's selection if it is higher -- that is where
+-- the aircraft is going afterwards anyway), never above the `alt<=` of the fix being flown to.
+-- Past the procedure's last fix, or with AP-NAV off, the vertical goes back to ALT-AP.
+function DEP.sidTick()
+    local apnav = redstone.getInput(CFG.APSWITCH.SIDE)
+    if DEP.phase == "SIDREADY" then
+        if apnav then DEP.phase = "SID" else return end
+    end
+    if not apnav or not DEP.sidLast or NAV.index > DEP.sidLast then
+        DEP.finish("cancel")
+        DEP.sidLast = nil
+        return
+    end
+    local pts = NAV.points
+    local want = DEP.alt + CFG.DEP.CLIMB_AGL
+    for k = math.max(NAV.index, 1), DEP.sidLast do
+        if pts[k] and pts[k].lo and pts[k].lo > want then want = pts[k].lo end
+    end
+    local sel = APR.cruiseAlt()
+    if sel and sel > want then want = sel end
+    local nx = pts[NAV.index]
+    if nx and nx.hi and want > nx.hi then want = nx.hi end
+    DEP.vs = clamp((want - NAV.posY) * CFG.PROC.ALT_KP, -LG.RWY_VS_MAX, CFG.PROC.CLIMB_VS)
 end
 
 -- The status screen's line for a departure, and its colour; nil when there is none.
 function DEP.line()
     local p = DEP.phase
     if p == "OFF" then return nil end
-    local t = string.format("DEP %s %03d ", DEP.name,
+    if p == "SIDREADY" then return "DEP " .. (DEP.sid or "") .. " ARMED - AP-NAV off", colours.brown end
+    if p == "SID" then
+        local nx = NAV.points[NAV.index]
+        return string.format("DEP %s %s VS %+.1f", DEP.sid or "", nx and nx.name or "",
+            DEP.vs), colours.lime
+    end
+    local t = string.format("DEP %s %03d ", DEP.sid or DEP.name,
         math.floor((180 - math.deg(DEP.hdg)) % 360 + 0.5) % 360)
     if p == "READY" then return t .. "ARMED - AP-NAV off", colours.brown end
     if p == "ALIGN" then
@@ -4007,10 +4436,8 @@ local function setRoute(name, resume)
     if not c then return false end
     local pts = {}
     for _, pname in ipairs(expandCourseSeq(c.seq)) do
-        local p = POINTS[pname]
-        if p then
-            table.insert(pts, {name = p.name, x = p.x, z = p.z, kind = p.kind})
-        end
+        local p = APR.pt(pname)
+        if p then table.insert(pts, p) end
     end
     if #pts == 0 then return false end
     local owned = DEP.reset()   -- BEFORE the teardown: was the vertical held? (DEP.commit)
@@ -4231,8 +4658,8 @@ function RTR.setSolvedRoute(destName)
     if not path then return false, err or "No route" end
     local pts = {}
     for _, pname in ipairs(path) do
-        local p = POINTS[pname]
-        if p then table.insert(pts, {name = p.name, x = p.x, z = p.z, kind = p.kind}) end
+        local p = APR.pt(pname)
+        if p then table.insert(pts, p) end
     end
     if #pts == 0 then return false, "No route to " .. destName end
     local owned = DEP.reset()   -- BEFORE the teardown: was the vertical held? (DEP.commit)
@@ -4598,6 +5025,12 @@ local function navTick()
         TAVOID.active = false
         DEP.climbTick()
         broadcastVertical()
+    elseif DEP.phase == "SID" or DEP.phase == "SIDREADY" then
+        -- ...and a departure PROCEDURE after it, to its last fix (DEP.sidTick). Authored and
+        -- checked against the ground like an arrival, so no terrain floor inside it either.
+        TAVOID.active = false
+        DEP.sidTick()
+        broadcastVertical()
     else
         TAVOID.tick()
         broadcastVertical()
@@ -4827,6 +5260,7 @@ function NDU.applyNow(m)
     loadPoints()
     loadCourses()
     loadLanding()
+    APR.index()
     -- Everything derived from the old tables goes: a list page can now point past the end
     -- of its list, and the DIRECT-TO picker holds a 1 Hz cache of the sorted point list.
     -- (The route graph needs no invalidation -- RTR rebuilds it from scratch per solve.)
@@ -4905,6 +5339,20 @@ function NDU.status()
         tostring(NDU.rev or "?"), tostring(NDU.serverId or "?")), colours.green
 end
 
+-- ALT-AP's SELECTION, overheard. The altitude selector broadcasts it to the UAC on
+-- <family>_altap once a second while a panel is selected (01 §quick index); the FMS only
+-- listens -- a new listener is free, a second broadcaster is what the one-broadcaster rule
+-- forbids. It is the altitude the aircraft will be at when it reaches an arrival, which is what
+-- the circling laps are sized from (APR.circleArr) and what an arrival joins at (APR.arm).
+function APR.altapLoop()
+    while true do
+        local _, msg = rednet.receive(CFG.PROC.ALTAP_PROTOCOL, 1)
+        if type(msg) == "table" and tonumber(msg.alti) then
+            APR.altSel, APR.altSelAt = tonumber(msg.alti), os.clock()
+        end
+    end
+end
+
 function NDU.loop()
     local nextPull = 0
     while true do
@@ -4961,15 +5409,28 @@ end
 -- Only landing-capable sites, with their approach heading / altitude, for the LAND menu.
 local function itemsFromLandingSites()
     local items = {}
+    local aeros = {}
     for name, li in pairs(LANDING) do
         local p = POINTS[name]
-        if p then
-            local extra = (li.type == "rwy") and string.format(" %dm", li.rwyLen) or ""
+        if p and isLandingSite(name) then
+            local extra = (li.type == "rwy") and string.format(" %dm%s", li.rwyLen,
+                li.width == "narrow" and " N" or "") or ""
+            local dir = tonumber(li.dir) and string.format("%03d", math.floor(tonumber(li.dir) + 0.5) % 360)
+                or li.dir:upper()
             table.insert(items, {
                 key = name,
                 label = string.format("%-6s %d,%d  %s %s%s  alt %d",
-                    p.name, p.x, p.z, li.type:upper(), li.dir:upper(), extra, li.alt),
+                    p.name, p.x, p.z, li.type:upper(), dir, extra, li.alt),
             })
+            if li.aero then aeros[li.aero] = (aeros[li.aero] or 0) + 1 end
+        end
+    end
+    -- ...and each AERODROME, which leaves the facility and its arrival to APR.prep.
+    for aero, n in pairs(aeros) do
+        local p = POINTS[aero]
+        if p and APR.isAerodrome(aero) then
+            table.insert(items, { key = aero,
+                label = string.format("%-6s %d,%d  AERODROME (%d)", aero, p.x, p.z, n) })
         end
     end
     table.sort(items, function(a, b) return a.key < b.key end)
@@ -5297,8 +5758,8 @@ local function chooseRouteStart(name)
     -- Same point list setRoute will build, so the preview matches what RESUME actually flies.
     local pts = {}
     for _, pname in ipairs(expandCourseSeq(c.seq)) do
-        local p = POINTS[pname]
-        if p then table.insert(pts, {name = p.name, x = p.x, z = p.z, kind = p.kind}) end
+        local p = APR.pt(pname)
+        if p then table.insert(pts, p) end
     end
     while true do
         clearHitboxes()
@@ -5454,8 +5915,8 @@ function RTR.drawPlanPreview()
     -- Snapshot points so bestResumeIndex can preview the same join the commit will make.
     local pts = {}
     for _, pname in ipairs(path) do
-        local p = POINTS[pname]
-        if p then table.insert(pts, {name = p.name, x = p.x, z = p.z, kind = p.kind}) end
+        local p = APR.pt(pname)
+        if p then table.insert(pts, p) end
     end
     local ri = bestResumeIndex(pts)
 
@@ -5982,7 +6443,8 @@ local function drawCourseDetail()
             -- get tapped away.
             local coordStr = (p and string.format("(%d,%d)", p.x, p.z))
                 or (COURSES[pname] and "(course)")
-                or (LANDING[pname] and LANDING[pname].type == "appr" and "(approach)")
+                or (LANDING[pname] and LANDING[pname].type == "arr" and "(arrival)")
+                or (LANDING[pname] and LANDING[pname].type == "dep" and "(departure)")
                 or "(missing)"
             term.setTextColour(colours.white)
             term.setCursorPos(2, y)
@@ -6186,7 +6648,12 @@ local function overrideLoop()
             -- `release` (it keeps the pick the tap just made), as for a terrain hold. In the
             -- climb-out the route flies on; on the runway the run is given up as well, and the
             -- aircraft leaves under ALT-AP and flies the same path from where it is.
-            if DEP.phase == "CLIMB" then DEP.finish("release") else DEP.abandon("release") end
+            if DEP.phase == "CLIMB" or DEP.phase == "SID" then
+                DEP.finish("release")
+                DEP.sidLast = nil
+            else
+                DEP.abandon("release")
+            end
         elseif sender and TAVOID.active then
             -- Pilot tapped ALT-AP during an automatic terrain-avoidance hold: hand the
             -- vertical channel back at once, exactly as a landing override does, and stand
@@ -8088,6 +8555,7 @@ end
 loadPoints()
 loadCourses()
 loadLanding()
+APR.index()
 
 local nativeTerm = term.current()
 
@@ -8097,7 +8565,7 @@ end
 
 local ok, err = pcall(function()
     parallel.waitForAny(navLoop, uiLoop, overrideLoop, hsiLoop, NDU.loop, TD.loop,
-        apAnnounceLoop, TERR.loop, TFC.loop, ATC.loop)
+        apAnnounceLoop, TERR.loop, TFC.loop, ATC.loop, APR.altapLoop)
 end)
 
 term.redirect(nativeTerm)

@@ -1,0 +1,21 @@
+; landing facilities and procedures (airways format, 2026-12-01). Spec: _docs/09-navigation-database.md
+; An AERODROME is a three-letter point in points.db; everything below belongs to one by its first three letters.
+;
+; HELIPAD   <AERO>H<nn>=heli,x,z,altitude,direction            e.g. TMUH01=heli,666,588,64,n
+;   direction: n/e/s/w, x for don't care, or a heading in degrees. altitude = surveyed surface Y.
+; RUNWAY    <AERO><bearing>[L|R|C]=rwy,startX,startZ,endX,endZ,altitude,width
+;   ONE record per strip. The key names the end at START (landing from start towards end); the
+;   other end's designator is derived (reciprocal bearing, L<->R). width: narrow | wide
+;   (a narrow strip refuses aircraft whose apconf says CFG.ATC.WIDE). e.g. TMU18 = also TMU36.
+; DEPARTURE <AERO>D<A-Z>=dep,<facility>                         e.g. WAXDA=dep,WAX06
+; ARRIVAL   <AERO>A<A-Z>=arr,<facility>[,<missed approach id>]  e.g. TMUAB=arr,TMU36,TMU36_GAWP
+;   A procedure's fixes are its own numbered points in points.db (WAXDA01, WAXDA02, ...), flown in
+;   number order; a departure starts at the facility, an arrival ends at it. The FMS picks one of
+;   each to suit the flight plan, and the arrival decides which end of a strip is landed on.
+;   A point <fix>C<nn> (WAXDA03C01, ...) is a CIRCLING loop owned by <fix>: fix, C01..Cnn, fix,
+;   flown as many times as the climb or descent needs (decided when the plan is built).
+;   Point tags (points.db): iaf = latest point the arrival may be joined at (default: the first);
+;   alt>=N / alt<=N = altitude window at the fix (world Y); spd<=N = speed limit from the fix on.
+; GO-AROUND <id>=goaround-wp,minimumAltitude,<fixes...>  (starts AND ends at the runway end served)
+;           <id>=goaround,startX,startZ,endX,endZ,altitude  (straight leg, matched by geometry)
+; Minecraft coord convention: North Z-, East X+, South Z+, West X-, Altitude Y.

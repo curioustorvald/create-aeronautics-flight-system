@@ -73,36 +73,42 @@ local REV_FILE     = "navdata.rev"
 -- Reproduced verbatim whenever landing.db is rewritten -- it is the only documentation of
 -- the field order and of Minecraft's compass/axis convention, and it belongs in the file
 -- rather than only in this program.
-local LANDING_HEADER = [[; autolanding info
-; aerodrome/poi = type (heli,rwy,goaround,appr), direction (n, w, s, e; x for don't care; integer/decimal number for heading), altitude, runway length in meters (ignored for heli)
-; IF TYPE IS goaround (goaround pattern), the format changes:
-; random id = "goaround", starting point X, starting point Y, ending point X, ending point Y, altitude
-; random id = "goaround-wp", minimum altitude, waypoints (always starts AND ends at the runway it belongs to)
-; an FMS should be able to circle into the goaround route, fly straight, circle back to runway line, realign, and try landing again.
-; IF TYPE IS appr (approach pattern), the format AND the interpretation changes:
-; interpretation, on preparation to the landing, the FMS MUST choose the most suitable approach pattern according to its current position and heading
-; random id = "appr", minimum altitude, waypoints
-; BOTH GOAROUND AND APPROACH PATTERN CAN REFERENCE EACH OTHERS PATTERN
-;   appr naming another appr  = continue as that pattern; its fixes are spliced in where the id stands
-;   appr naming a goaround    = that circuit is this approach's MISSED APPROACH, and names the runway it ends at
-; ALL AEROPLANES MUST ABIDE BY THE GOAROUND AND APPROACH PATTERNS
-; Minecraft coord convention:
-; North: Z-
-; East: X+
-; South: Z+
-; West: X-
-; Altitude: Y axis
+local LANDING_HEADER = [[; landing facilities and procedures (airways format, 2026-12-01). Spec: _docs/09-navigation-database.md
+; An AERODROME is a three-letter point in points.db; everything below belongs to one by its first three letters.
+;
+; HELIPAD   <AERO>H<nn>=heli,x,z,altitude,direction            e.g. TMUH01=heli,666,588,64,n
+;   direction: n/e/s/w, x for don't care, or a heading in degrees. altitude = surveyed surface Y.
+; RUNWAY    <AERO><bearing>[L|R|C]=rwy,startX,startZ,endX,endZ,altitude,width
+;   ONE record per strip. The key names the end at START (landing from start towards end); the
+;   other end's designator is derived (reciprocal bearing, L<->R). width: narrow | wide
+;   (a narrow strip refuses aircraft whose apconf says CFG.ATC.WIDE). e.g. TMU18 = also TMU36.
+; DEPARTURE <AERO>D<A-Z>=dep,<facility>                         e.g. WAXDA=dep,WAX06
+; ARRIVAL   <AERO>A<A-Z>=arr,<facility>[,<missed approach id>]  e.g. TMUAB=arr,TMU36,TMU36_GAWP
+;   A procedure's fixes are its own numbered points in points.db (WAXDA01, WAXDA02, ...), flown in
+;   number order; a departure starts at the facility, an arrival ends at it. The FMS picks one of
+;   each to suit the flight plan, and the arrival decides which end of a strip is landed on.
+;   A point <fix>C<nn> (WAXDA03C01, ...) is a CIRCLING loop owned by <fix>: fix, C01..Cnn, fix,
+;   flown as many times as the climb or descent needs (decided when the plan is built).
+;   Point tags (points.db): iaf = latest point the arrival may be joined at (default: the first);
+;   alt>=N / alt<=N = altitude window at the fix (world Y); spd<=N = speed limit from the fix on.
+; GO-AROUND <id>=goaround-wp,minimumAltitude,<fixes...>  (starts AND ends at the runway end served)
+;           <id>=goaround,startX,startZ,endX,endZ,altitude  (straight leg, matched by geometry)
+; Minecraft coord convention: North Z-, East X+, South Z+, West X-, Altitude Y.
 ]]
 
 local POINTS_HEADER_POI = "; aerodromes and/or point-of-interests (always three letters)"
 local POINTS_HEADER_VOR = "; waypoints (VORs are always five letters long)"
+local POINTS_HEADER_PROC =
+    "; procedure points: <AERO>D|A<type><nn>[C<nn>]=x,z[;iaf][;alt>=N][;alt<=N][;spd<=N]"
 -- Reproduced whenever course.db is rewritten, for the same reason LANDING_HEADER is: a route
 -- entry that is not a point is a REFERENCE, and the file should say so where it is read.
 local COURSE_HEADER     = [[; routes
 ; ROUTE-NAME=N1,N2,...,Nn  -- at least two, name charset A-Z 0-9 -
 ; a token may name another ROUTE instead of a point: its own waypoints are spliced in there
-; a token may name an "appr" pattern from landing.db: that published approach is flown in
-;   there, and the route then lands by it -- minimum altitude and missed approach included
+; a token may name an ARRIVAL (TMUAB) from landing.db: its fixes and its facility are spliced
+;   in, and the route lands by it -- constraints and missed approach included
+; a token may name a DEPARTURE (WAXDA): its fixes are spliced in, and that strip end is flown
+; a token may name a FACILITY (TMU36, TMUH01) -- a route that lands on that one
 ; a goaround id is NOT a route and is skipped: it is how you leave, not how you arrive
 ; unknown names are skipped, and the route is silently shortened around them]]
 
@@ -164,18 +170,48 @@ local function stampOf(a, b, c, d)
     return string.format("%04x%04x.%d", math.floor(h / 65536), h % 65536, #s)
 end
 
+-- AIRWAYS NAMES (2026-12-01), the same patterns autopilot.lua's APR.procOf / loadLanding use.
+local function procOf(name)
+    local id = name:match("^(%u%u%u[DA]%u)%d%dC%d%d$") or name:match("^(%u%u%u[DA]%u)%d%d$")
+    return id
+end
+local function otherEnd(key)
+    local aero, nn, side = key:match("^(%u%u%u)(%d%d)([LRC]?)$")
+    if not aero then return nil end
+    local r = (tonumber(nn) + 18 - 1) % 36 + 1
+    side = (side == "L" and "R") or (side == "R" and "L") or side
+    return string.format("%s%02d%s", aero, r, side)
+end
+local function pointKind(name)
+    return (#name == 5 or procOf(name)) and "vor" or "poi"
+end
+-- Point tags, normalised (the FMS ignores what it does not know; this refuses it).
+local function parseTags(rest)
+    local tags = {}
+    for tag in (rest or ""):gmatch(";%s*([^;]+)") do
+        tag = trim(tag):lower()
+        if tag == "iaf" or tag:match("^alt[<>]=%-?%d+$") or tag:match("^spd<=%d+$") then
+            table.insert(tags, tag)
+        else
+            return nil, "unknown tag '" .. tag .. "'"
+        end
+    end
+    return table.concat(tags, ";")
+end
+
 -- The three parsers apply line-for-line the same tests the FMS applies.
 local function parsePoints(body)
     local pts, order = {}, {}
     for line in (body or ""):gmatch("[^\r\n]+") do
         local t = trim(line)
         if t ~= "" and t:sub(1, 1) ~= ";" then
-            local name, xs, zs = t:match("^(%a+)=(%-?%d+),(%-?%d+)$")
-            if name then
+            local name, xs, zs, rest = t:match("^(%w+)=(%-?%d+),(%-?%d+)(.*)$")
+            local tags = name and procOf(name) and parseTags(rest) or ""
+            if name and (name:match("^%a+$") or procOf(name)) and tags then
                 if not pts[name] then table.insert(order, name) end
                 pts[name] = {
                     name = name, x = tonumber(xs), z = tonumber(zs),
-                    kind = (#name == 5) and "vor" or "poi",
+                    kind = pointKind(name), tags = tags,
                 }
             end
         end
@@ -208,57 +244,58 @@ end
 
 local function parseLanding(body)
     local lnd, order = {}, {}
+    local function add(id, rec)
+        if not lnd[id] then table.insert(order, id) end
+        rec.name = id
+        lnd[id] = rec
+    end
     for line in (body or ""):gmatch("[^\r\n]+") do
         local t = trim(line)
         if t ~= "" and t:sub(1, 1) ~= ";" then
-            local name, ty, dir, alt, rwy = t:match("^(%a+)=(%a+),([%a%.%d]+),(%-?%d+),(%-?%d+)$")
-            -- GO-AROUND routes are a SECOND record shape in the same file (see the header):
-            -- an arbitrary id, then the two ends of a straight leg and the altitude to fly it
-            -- at. They are not landing SITES -- they are not tied to a point and nothing here
-            -- may treat them as one -- but they live in landing.db because they belong to the
-            -- runway they serve. Parsed and re-serialised so an edit made on this screen can
-            -- never quietly drop them (the old single pattern did exactly that: the ids carry
-            -- an underscore and there are five numbers, so no goaround line matched, and
-            -- bodyLanding() then rewrote the file from what HAD matched).
+            -- The airways format (2026-12-01; the header above is the spec). Every shape is
+            -- parsed and re-serialised so an edit made here can never quietly drop one.
+            local rk, sx, sz, ex, ez, ralt, rw = t:match(
+                "^(%u%u%u%d%d[LRC]?)=rwy,(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%a+)$")
+            local hk, hx, hz, halt, hdir = t:match(
+                "^(%u%u%uH%d%d)=heli,(%-?%d+),(%-?%d+),(%-?%d+),([%a%.%d]+)$")
+            local pk, pty, pfac, pga = t:match("^(%u%u%u[DA]%u)=(%a+),([%w]+),?([%w_]*)$")
             local gid, gx1, gz1, gx2, gz2, galt =
                 t:match("^([%w_]+)=goaround,(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+),(%-?%d+)$")
-            -- ...and a THIRD shape, the preferred one: the same circuit published as a list of
-            -- waypoints rather than one leg, with the runway it serves named at both ends of
-            -- that list. Same rule as above and for the same reason -- it is parsed here only
-            -- so that it survives being re-serialised.
             local wid, walt, wseq = t:match("^([%w_]+)=goaround%-wp,(%-?%d+),(.+)$")
-            -- ...and a FOURTH: a published APPROACH -- how an aircraft ARRIVES, where the two
-            -- above are how it leaves again. Same list shape as the circuit, same reason for
-            -- parsing it here (so that it survives being re-serialised), and the same trap
-            -- avoided: an appr line matches none of the site patterns, so a version of this
-            -- program that did not know about it would rewrite the file without them.
-            local aid, aalt, aseq = t:match("^([%w_]+)=appr,(%-?%d+),(.+)$")
-            if gid then
-                if not lnd[gid] then table.insert(order, gid) end
-                lnd[gid] = {
-                    name = gid, type = "goaround",
-                    x1 = tonumber(gx1), z1 = tonumber(gz1),
-                    x2 = tonumber(gx2), z2 = tonumber(gz2), alt = tonumber(galt),
-                }
-            elseif wid or aid then
-                local id, ty, altS, body =
-                    wid or aid, wid and "goaround-wp" or "appr", walt or aalt, wseq or aseq
+            if rk then
+                add(rk, { type = "rwy", x1 = tonumber(sx), z1 = tonumber(sz), x2 = tonumber(ex),
+                    z2 = tonumber(ez), alt = tonumber(ralt), width = rw:lower() })
+            elseif hk then
+                add(hk, { type = "heli", x = tonumber(hx), z = tonumber(hz), alt = tonumber(halt),
+                    dir = hdir:lower() })
+            elseif pk and (pty == "dep" or pty == "arr") then
+                add(pk, { type = pty, fac = pfac, ga = (pga ~= "" and pga or nil) })
+            elseif gid then
+                add(gid, { type = "goaround", x1 = tonumber(gx1), z1 = tonumber(gz1),
+                    x2 = tonumber(gx2), z2 = tonumber(gz2), alt = tonumber(galt) })
+            elseif wid then
                 local seq = {}
-                for p in body:gmatch("[^,]+") do table.insert(seq, trim(p)) end
-                if not lnd[id] then table.insert(order, id) end
-                lnd[id] = {
-                    name = id, type = ty, alt = tonumber(altS), seq = seq,
-                }
-            elseif name then
-                if not lnd[name] then table.insert(order, name) end
-                lnd[name] = {
-                    name = name, type = ty:lower(), dir = dir:lower(),
-                    alt = tonumber(alt), rwyLen = tonumber(rwy),
-                }
+                for p in wseq:gmatch("[^,]+") do table.insert(seq, trim(p)) end
+                add(wid, { type = "goaround-wp", alt = tonumber(walt), seq = seq })
             end
         end
     end
     return lnd, order
+end
+
+-- Every FACILITY name the landing records define: each pad, and BOTH ends of each strip (the
+-- record names one; the other is derived). These are what a course or a procedure may name.
+local function facilities()
+    local f = {}
+    for name, l in pairs(DB.landing) do
+        if l.type == "heli" then f[name] = l
+        elseif l.type == "rwy" then
+            f[name] = l
+            local o = otherEnd(name)
+            if o then f[o] = l end
+        end
+    end
+    return f
 end
 
 -- sites.db is not parsed here beyond counting its SITE= lines for the dashboard: the ATC
@@ -277,19 +314,21 @@ end
 -- VOR block, each under its comment) so a file written here and one written by an aircraft
 -- look the same.
 local function bodyPoints()
-    local pois, vors = {}, {}
+    local pois, vors, procs = {}, {}, {}
     for _, name in ipairs(DB.pointOrder) do
         local p = DB.points[name]
-        if p then table.insert(p.kind == "vor" and vors or pois, p) end
+        if p then table.insert((procOf(name) and procs) or (p.kind == "vor" and vors) or pois, p) end
     end
     local out = {POINTS_HEADER_POI}
-    for _, p in ipairs(pois) do
-        table.insert(out, string.format("%s=%d,%d", p.name, p.x, p.z))
+    local function put(p)
+        local t = (p.tags and p.tags ~= "") and (";" .. p.tags) or ""
+        table.insert(out, string.format("%s=%d,%d%s", p.name, p.x, p.z, t))
     end
+    for _, p in ipairs(pois) do put(p) end
     table.insert(out, POINTS_HEADER_VOR)
-    for _, p in ipairs(vors) do
-        table.insert(out, string.format("%s=%d,%d", p.name, p.x, p.z))
-    end
+    for _, p in ipairs(vors) do put(p) end
+    table.insert(out, POINTS_HEADER_PROC)
+    for _, p in ipairs(procs) do put(p) end
     table.insert(out, "")
     return table.concat(out, "\n") .. "\n"
 end
@@ -307,19 +346,30 @@ local function bodyCourses()
 end
 
 local function bodyLanding()
-    local out = {}
+    local sec = { heli = {}, rwy = {}, ga = {}, dep = {}, arr = {} }
     for _, name in ipairs(DB.landOrder) do
         local l = DB.landing[name]
-        if l and l.type == "goaround" then
-            table.insert(out, string.format("%s=goaround,%d,%d,%d,%d,%d",
-                l.name, l.x1, l.z1, l.x2, l.z2, l.alt))
-        elseif l and (l.type == "goaround-wp" or l.type == "appr") then
-            -- Both list shapes write out identically bar the keyword: id, altitude, fixes.
-            table.insert(out, string.format("%s=%s,%d,%s",
-                l.name, l.type, l.alt, table.concat(l.seq, ",")))
-        elseif l then
-            table.insert(out, string.format("%s=%s,%s,%d,%d", l.name, l.type, l.dir, l.alt, l.rwyLen))
+        if l and l.type == "heli" then
+            table.insert(sec.heli, string.format("%s=heli,%d,%d,%d,%s", name, l.x, l.z, l.alt, l.dir))
+        elseif l and l.type == "rwy" then
+            table.insert(sec.rwy, string.format("%s=rwy,%d,%d,%d,%d,%d,%s",
+                name, l.x1, l.z1, l.x2, l.z2, l.alt, l.width))
+        elseif l and l.type == "goaround" then
+            table.insert(sec.ga, string.format("%s=goaround,%d,%d,%d,%d,%d",
+                name, l.x1, l.z1, l.x2, l.z2, l.alt))
+        elseif l and l.type == "goaround-wp" then
+            table.insert(sec.ga, string.format("%s=goaround-wp,%d,%s",
+                name, l.alt, table.concat(l.seq, ",")))
+        elseif l and (l.type == "dep" or l.type == "arr") then
+            table.insert(sec[l.type], string.format("%s=%s,%s%s", name, l.type, l.fac,
+                l.ga and ("," .. l.ga) or ""))
         end
+    end
+    local out = {}
+    for _, k in ipairs({ {"heli", "; helipads"}, {"rwy", "; runways"},
+            {"ga", "; go-around circuits"}, {"dep", "; departures"}, {"arr", "; arrivals"} }) do
+        table.insert(out, k[2])
+        for _, l in ipairs(sec[k[1]]) do table.insert(out, l) end
     end
     return LANDING_HEADER .. table.concat(out, "\n") .. "\n"
 end
@@ -458,14 +508,17 @@ end
 -- continue as another route, and lets it name a published APPROACH from landing.db -- see
 -- autopilot.lua's expandCourseSeq, which actually flies both.
 --   "course" -- `WAX-TMU=WAX,WAU-TMU` is "WAX, then fly WAU-TMU"
---   "appr"   -- `AGS-TMV=AGS,...,TMV_APPR4` is "...then arrive by TMV_APPR4"
+--   "arr"    -- `TMU-NUK18=TMU,TAIMU,BULTA,NUKAB` is "...then arrive by NUKAB"
+--   "dep"    -- `WAX-TMU=WAX,WAXDA,...` is "leave WAX by WAXDA"
+--   "facility" -- a pad or a strip end (airways format: they are not points any more)
 -- A go-around id is deliberately NOT one of them: a missed-approach procedure is not a route,
 -- and splicing one into an arrival would fly a lap of the aerodrome on the way in.
 -- nil for anything else, which is a genuinely broken reference.
 local function courseRefKind(name)
     if DB.courses[name] then return "course" end
     local l = DB.landing[name]
-    if l and l.type == "appr" then return "appr" end
+    if l and (l.type == "arr" or l.type == "dep") then return l.type end
+    if facilities()[name] then return "facility" end
     return nil
 end
 
@@ -489,7 +542,9 @@ end
 local function patternUnknowns(seq)
     local bad = {}
     for _, p in ipairs(seq) do
-        if not DB.points[p] and not DB.landing[p] then table.insert(bad, p) end
+        if not DB.points[p] and not DB.landing[p] and not facilities()[p] then
+            table.insert(bad, p)
+        end
     end
     return bad
 end
@@ -499,7 +554,8 @@ end
 
 local function validatePointName(name)
     if name == "" then return false, "Name required" end
-    if not name:match("^%u+$") then return false, "Letters A-Z only" end
+    if procOf(name) then return true end      -- WAXDA03 / WAXDA03C02 (airways format)
+    if not name:match("^%u+$") then return false, "A-Z, or a procedure point" end
     if #name ~= 3 and #name ~= 5 then return false, "3 letters = POI, 5 = VOR" end
     return true
 end
@@ -552,7 +608,11 @@ local function savePoint(oldName, name, xs, zs)
         table.insert(DB.pointOrder, name)
     end
 
-    DB.points[name] = {name = name, x = x, z = z, kind = (#name == 5) and "vor" or "poi"}
+    -- Tags (airways) are kept across an edit made here: this form has no field for them, and
+    -- they are set in the Stevensen Chart or by hand. A renamed point keeps its own.
+    local old = DB.points[oldName or name] or DB.points[name]
+    DB.points[name] = {name = name, x = x, z = z, kind = pointKind(name),
+                       tags = procOf(name) and old and old.tags or ""}
     commit()
     return true
 end
@@ -566,7 +626,11 @@ local function deletePoint(name)
     if #usedGa > 0 then
         return false, "In use by pattern " .. table.concat(usedGa, ", ")
     end
-    if DB.landing[name] then return false, "Delete its LANDING entry first" end
+    if #name == 3 then
+        for lname in pairs(facilities()) do
+            if lname:sub(1, 3) == name then return false, "Aerodrome of " .. lname end
+        end
+    end
     DB.points[name] = nil
     for i, n in ipairs(DB.pointOrder) do
         if n == name then table.remove(DB.pointOrder, i); break end
@@ -609,32 +673,6 @@ local function deleteCourse(name)
     return true
 end
 
-local LAND_TYPES = {"heli", "rwy"}
-local LAND_DIRS  = {"n", "e", "s", "w", "x"}
-
-local function saveLanding(oldName, name, ty, dir, alts, rwys)
-    if name == "" then return false, "Site required" end
-    -- A landing entry for a point that does not exist can never be reached: the FMS only
-    -- consults landing.db for a point it is already flying to.
-    if not DB.points[name] then return false, name .. " is not a point" end
-    if name ~= oldName and DB.landing[name] then return false, name .. " already has an entry" end
-    local alt, rwy = tonumber(alts), tonumber(rwys)
-    if not alt or not rwy then return false, "ALT and RWY must be numbers" end
-    if alt ~= math.floor(alt) or rwy ~= math.floor(rwy) then return false, "ALT and RWY must be whole" end
-
-    if oldName and name ~= oldName then
-        DB.landing[oldName] = nil
-        for i, n in ipairs(DB.landOrder) do
-            if n == oldName then DB.landOrder[i] = name; break end
-        end
-    elseif not oldName then
-        table.insert(DB.landOrder, name)
-    end
-    DB.landing[name] = {name = name, type = ty, dir = dir, alt = alt, rwyLen = rwy}
-    commit()
-    return true
-end
-
 local function deleteLanding(name)
     DB.landing[name] = nil
     for i, n in ipairs(DB.landOrder) do
@@ -653,7 +691,42 @@ local NET = {
     lastTx  = nil,
     txCount = 0,
     clients = {},   -- id -> {id, label, rev, stamp, at, kind}
+    -- FILE WATCH (2026-12-02). An edit made OUTSIDE this program -- the Stevensen Chart's Save,
+    -- a hand edit -- used to wait for the next periodic send, up to BROADCAST_INTERVAL. Now the
+    -- four files' modification times are looked at every loop pass (1 s) and a change is
+    -- broadcast as soon as they have stood still for SETTLE s: the chart writes four files one
+    -- after another, and a send in the middle of that would put a new points.db beside an old
+    -- course.db on the wire. (refreshFromDisk still refuses a missing or emptied file.)
+    SETTLE  = 1.0,
+    watchSig = nil, watchAt = nil,
 }
+
+-- The four files' modification times (and sizes) as one string; nil where fs.attributes is not
+-- available (an old CC), which simply leaves the periodic send as the only path.
+function NET.diskSig()
+    if not fs.attributes then return nil end
+    local t = {}
+    for _, f in ipairs({POINTS_FILE, COURSE_FILE, LANDING_FILE, SITES_FILE}) do
+        local ok, a = pcall(fs.attributes, f)
+        t[#t + 1] = (ok and a) and (tostring(a.modified) .. ":" .. tostring(a.size)) or "-"
+    end
+    return table.concat(t, "|")
+end
+
+-- Called once per loop pass: broadcast at once when the files changed and have settled. A
+-- change this program made itself (commit) is already on the wire -- applied() sends -- and
+-- refreshFromDisk finds the stamp unchanged, so that send is skipped by the stamp test.
+function NET.watch()
+    local sig = NET.diskSig()
+    if not sig then return end
+    if NET.watchSig == nil then NET.watchSig = sig return end
+    if sig ~= NET.watchSig then
+        NET.watchSig, NET.watchAt = sig, os.clock()
+    elseif NET.watchAt and os.clock() - NET.watchAt >= NET.SETTLE then
+        NET.watchAt = nil
+        if refreshFromDisk() then NET.send() end
+    end
+end
 
 function NET.message()
     return {
@@ -716,6 +789,7 @@ function NET.loop()
     NET.send()
     while true do
         if os.clock() >= NET.nextTx then NET.send() end
+        NET.watch()
         -- The 1 s timeout doubles as the dashboard's clock: the timer event it posts wakes
         -- the UI loop too, which is what makes the countdown and the client ages tick.
         local sender, msg = rednet.receive(NAVDATA_PROTOCOL, 1)
@@ -954,7 +1028,7 @@ local function openPointForm(name)
     local p = name and DB.points[name]
     FORM.kind, FORM.editing, FORM.focus = "point", name, 1
     FORM.fields = {
-        newField("NAME", p and p.name or "", 5, "^%a$", true, "3=POI 5=VOR"),
+        newField("NAME", p and p.name or "", 10, "^%w$", true, "3=POI 5=VOR or proc"),
         newField("X",    p and tostring(p.x) or "", 8, "^[%d%-]$", false, "whole"),
         newField("Z",    p and tostring(p.z) or "", 8, "^[%d%-]$", false, "whole"),
     }
@@ -962,26 +1036,12 @@ local function openPointForm(name)
     UI.screen = "form"
 end
 
+-- AIRWAYS FORMAT (2026-12-01): no landing record is edited on this screen any more. Pads,
+-- strips, procedures and circuits are drawn in the Stevensen Chart (or written by hand) and
+-- reach the fleet from this server's disk like any other edit, because the disk is re-read
+-- before every send. A record can still be browsed and deleted here.
 local function openLandForm(name)
-    local l = name and DB.landing[name]
-    -- A PATTERN -- a go-around leg, a go-around circuit or a published approach -- has no
-    -- direction/length to edit and its own record shape; opening it in this form and saving
-    -- would rewrite it as an ordinary site and lose the procedure. They are hand-maintained in
-    -- the file. Keyword-tested, because that is the only thing all three share.
-    if l and (l.type == "goaround" or l.type == "goaround-wp" or l.type == "appr") then
-        toast("Patterns are edited in landing.db, not on this screen", colours.orange)
-        return   -- UI.screen unchanged, so the browser stays put
-    end
-    FORM.kind, FORM.editing, FORM.focus = "landing", name, 1
-    FORM.fields = {
-        newField("SITE", l and l.name or "", 5, "^%a$", true, "existing point"),
-        newChoice("TYPE", l and l.type or "heli", LAND_TYPES, "SPACE cycles"),
-        newChoice("DIR",  l and l.dir or "n", LAND_DIRS, "nose points"),
-        newField("ALT",  l and tostring(l.alt) or "", 6, "^[%d%-]$", false, "pad Y"),
-        newField("RWY",  l and tostring(l.rwyLen) or "0", 6, "^[%d%-]$", false, "m, rwy only"),
-    }
-    FORM.actions = name and {"SAVE", "DELETE", "CANCEL"} or {"SAVE", "CANCEL"}
-    UI.screen = "form"
+    toast("Edit landing.db in the Stevensen Chart", colours.orange)
 end
 
 local function openCourse(name)
@@ -1013,8 +1073,13 @@ local function pickItems()
         if name ~= CRS.editing then offer(name) end
     end
     for _, name in ipairs(DB.landOrder) do
-        if DB.landing[name].type == "appr" then offer(name) end
+        local ty = DB.landing[name].type
+        if ty == "arr" or ty == "dep" then offer(name) end
     end
+    local fac = {}
+    for name in pairs(facilities()) do fac[#fac + 1] = name end
+    table.sort(fac)
+    for _, name in ipairs(fac) do offer(name) end
     return out
 end
 
@@ -1115,8 +1180,9 @@ local function drawBrowseRow(y, name, selected)
         if p then
             put(11, y, string.format("%6d,%6d", p.x, p.z), colours.lime, bg)
             put(26, y, p.kind == "vor" and "VOR" or "POI", colours.brown, bg)
-            local l = DB.landing[name]
-            if l then put(31, y, l.type:upper() .. " " .. l.dir:upper(), colours.orange, bg) end
+            if procOf(name) then
+                put(31, y, procOf(name), colours.orange, bg)
+            end
             local n = #pointUsedBy(name)
             put(41, y, n > 0 and (n .. " crs") or "-", colours.brown, bg)
         end
@@ -1134,30 +1200,34 @@ local function drawBrowseRow(y, name, selected)
                 put(11, y, l.type, colours.cyan, bg)
                 put(20, y, string.format("%d,%d > %d,%d", l.x1, l.z1, l.x2, l.z2), colours.white, bg)
                 put(43, y, "alt " .. l.alt, colours.white, bg)
-            elseif l.type == "goaround-wp" or l.type == "appr" then
-                -- The site a procedure serves is the LAST name in its list -- a circuit starts
-                -- and ends at its runway, an approach ends at the site it arrives into -- and
-                -- that is the field worth showing: it is what an FMS matches on. An approach is
-                -- drawn in the arrival colour so the two are not read as the same thing at a
-                -- glance; the last name of an approach may itself be a reference, in which case
-                -- the site is whatever that pattern ends at and only the FMS resolves it.
-                local isAppr = (l.type == "appr")
-                put(11, y, l.type, isAppr and colours.lime or colours.cyan, bg)
+            elseif l.type == "goaround-wp" then
+                put(11, y, "ga-wp", colours.cyan, bg)
                 put(23, y, string.format("%2d wpt", #l.seq), colours.lime, bg)
-                put(30, y, (isAppr and "to  " or "rwy ") .. tostring(l.seq[#l.seq]),
-                    colours.white, bg)
+                put(30, y, "rwy " .. tostring(l.seq[#l.seq]), colours.white, bg)
                 put(41, y, "min " .. l.alt, colours.white, bg)
                 if #patternUnknowns(l.seq) > 0 then put(47, y, "BAD", colours.red, bg) end
+            elseif l.type == "dep" or l.type == "arr" then
+                -- A procedure's fixes are the points named after it; count them.
+                local n = 0
+                for pname in pairs(DB.points) do
+                    if pname:sub(1, 5) == name and not pname:find("C", 8, true) then n = n + 1 end
+                end
+                put(11, y, l.type, l.type == "arr" and colours.lime or colours.cyan, bg)
+                put(23, y, string.format("%2d wpt", n), colours.lime, bg)
+                put(30, y, (l.type == "arr" and "to " or "from ") .. l.fac, colours.white, bg)
+                if not facilities()[l.fac] or n == 0 then put(47, y, "BAD", colours.red, bg) end
+            elseif l.type == "rwy" then
+                put(11, y, "rwy/" .. tostring(otherEnd(name)), colours.lime, bg)
+                local len = math.sqrt((l.x2 - l.x1) ^ 2 + (l.z2 - l.z1) ^ 2)
+                put(23, y, string.format("%dm %s", math.floor(len + 0.5), l.width), colours.white, bg)
+                put(38, y, "alt " .. l.alt, colours.white, bg)
+                if not DB.points[name:sub(1, 3)] then put(47, y, "NO AD", colours.red, bg) end
             else
                 put(11, y, l.type, colours.lime, bg)
-                if tonumber(l.dir) then
-                    put(18, y, l.dir, colours.white, bg)
-                else
-                    put(18, y, "dir " .. l.dir, colours.white, bg)
-                end
-                put(27, y, "alt " .. l.alt, colours.white, bg)
-                if l.type == "rwy" then put(36, y, l.rwyLen .. "m", colours.white, bg) end
-                if not DB.points[name] then put(43, y, "NO PT", colours.red, bg) end
+                put(18, y, string.format("%d,%d", l.x or 0, l.z or 0), colours.white, bg)
+                put(32, y, "dir " .. tostring(l.dir), colours.white, bg)
+                put(40, y, "alt " .. tostring(l.alt), colours.white, bg)
+                if not DB.points[name:sub(1, 3)] then put(47, y, "NO AD", colours.red, bg) end
             end
         end
     end
@@ -1291,9 +1361,12 @@ local function drawCourse()
             elseif ref == "course" then
                 local n = #(DB.courses[name].seq or {})
                 put(15, y, string.format("course, %d fixes", n), colours.orange, bg)
-            elseif ref == "appr" then
+            elseif ref == "arr" or ref == "dep" then
                 local l = DB.landing[name]
-                put(15, y, string.format("approach, min %d", l.alt or 0), colours.orange, bg)
+                put(15, y, string.format("%s %s %s", ref == "arr" and "arrival" or "departure",
+                    ref == "arr" and "to" or "from", l.fac), colours.orange, bg)
+            elseif ref == "facility" then
+                put(15, y, "facility", colours.orange, bg)
             else
                 put(15, y, "unknown point", colours.red, bg)
             end
@@ -1453,10 +1526,6 @@ local function formSave()
     if FORM.kind == "point" then
         local ok, err = savePoint(FORM.editing, f[1].value, f[2].value, f[3].value)
         if applied(ok, err, "point " .. f[1].value) then openBrowse("points") end
-    else
-        local ok, err = saveLanding(FORM.editing, f[1].value, f[2].value, f[3].value,
-            f[4].value, f[5].value)
-        if applied(ok, err, "landing " .. f[1].value) then openBrowse("landing") end
     end
 end
 

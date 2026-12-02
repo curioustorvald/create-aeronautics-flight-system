@@ -1,0 +1,14 @@
+{
+  "bind": "127.0.0.1",
+  "port": 8765,
+  "data_dir": "/path/to/server/world/computercraft/computer/<nav data server id>",
+  "agt_dir": "/path/to/server/world/computercraft/disk/<terrain disk id>/terrain",
+  "relief_dir": "/path/to/server/relief",
+  "cache_dir": "cache",
+  "history_dir": "history",
+  "fms_dirs": [
+    "/path/to/server/world/computercraft/computer/<an FMS computer id>"
+  ],
+  "terrain_margin": 30,
+  "log": false
+}

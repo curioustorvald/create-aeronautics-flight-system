@@ -2,6 +2,6 @@
 ; Facility's remarks are parenthesised, using standard vocab.
 ; Site remarks Vocab:
 ; - narrow: "wide" airframes (e.g. Togekiss) cannot land
-TMU=TMU,TMA(narrow),TMV(narrow)
-NUK=NUK,NUS,NUN
-AGS=AGS,AGC(narrow)
+TMU=TMUH01,TMU36,TMU18,TMU27,TMU09
+NUK=NUKH01,NUK18,NUK36
+AGS=AGSH01,AGS27,AGS09

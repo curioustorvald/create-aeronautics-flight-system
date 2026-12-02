@@ -163,3 +163,31 @@ edit.
 
 `floppy_space_limit` in `config/computercraft-server.toml` must exceed the database size —
 the stock 125 000 bytes is far too small. It is currently 2 GiB − 1 against ~11 MB used.
+
+## `relief` — the Stevensen Chart's map texture (2026-12-02)
+
+`java -jar terrainbuild.jar relief [--all] [--near X,Z --radius M] [--relief-out DIR]` writes one
+512×512 **data** PNG per region (default `relief/` beside the jar) from the chunks' heightmaps only
+— no section decoding, so a whole world takes well under a minute: ground height, water and depth,
+canopy. The chart (`../stevensen-chart/`) styles it. `terrain-update.sh` runs it after every
+`update`; only regions the database covers unless `--all`, redone when the `.mca` is newer.
+
+## Heightmap width: 9 OR 11 bits per chunk (fixed 2026-12-02)
+
+A heightmap's entry width is set by the world height **when that chunk was saved**. A world whose
+build limit was raised (a mod, a datapack) holds both: vanilla's 37-long, 9-bit heightmaps in the
+old chunks and wider ones (52 longs, 11 bits in the author's world) in every chunk saved since.
+`decodeHeightmapW` takes the width from the array length (`-Daer.hmbits=N` overrides); both
+`relief` and the classifier use it.
+
+Until 2026-12-02 the classifier decoded every chunk at 9 bits. In the author's world (11.5% of
+chunks wide) that anchored the ground of 5 466 chunks 24–176 m underground — `groundAt()` read
+low there, and 5 309 false obstacles were charted (the real landscape, as a "floating" mass);
+WATER and TREES were missing on thousands. The highest charted top of every chunk, which
+clearance uses, never changed. **After upgrading the jar, run a full `build --force`** (the
+incremental `update` only redoes regions whose `.mca` changed).
+
+**Ceiling.** The database's 48 levels stop at Y 320 and sections above it are dropped. A world
+that builds higher is charted only to Y 320; charting more means more `LEVELS`, a geometry
+change every reader checks (`terrainconf.lua`'s `GEO`).
+

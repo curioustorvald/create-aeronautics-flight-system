@@ -550,57 +550,57 @@ the join at the start, which is exactly when we are not.
 Out of attempts, or nothing flyable: level off and hold on the runway heading — **no blind
 climb-away**, because without a route there is no altitude the FMS can be sure is clear.
 
-### Published approaches (`APR`)
+### Arrivals (`APR`, airways format 2026-12-01)
 
-`landing.db`'s fourth record shape. A field publishes one arrival per direction it can be
-arrived from, and the FMS picks **one** when the plan is prepared. Everything after the choice
-is an ordinary route — same corners, same speed profile, same straight-in final. There is
-deliberately no approach state machine.
+`landing.db`'s `arr` record plus its own numbered points (09 §3.5). An aerodrome publishes one per
+direction it can be arrived from, and the FMS picks **one** when the plan is prepared — which is
+also how it decides **which end of a strip** to land on. Everything after the choice is an
+ordinary route; what is not ordinary is the vertical.
 
-What is *not* ordinary is the vertical: these procedures put the last fix a few hundred metres
-from the threshold, and cruise height cannot be flown off in that distance. Entering the pattern
-(`APR.arm`) hands the vertical to the FMS and flies **exactly `LND.gaTick`'s waypoint branch**.
+**`APR.prep(pts)`** (after `setLandFinal`, before `LND.rwyPrep`/`PLAN.build`; it mutates `pts`):
 
-`APR.prep(pts)` — three cases, **and the order is the fix for the WAX bug**:
+* **Destination an aerodrome** (`setLandFinal` sets `NAV.landAero`, `landSite` stays nil):
+  `CFG.PROC.PREFER_PAD` → a pad (`APR.pickFacility(…, "heli")`), with an arrival only if one ends at
+  a pad; else the cheapest eligible arrival among all facilities (`APR.join`, which also replaces
+  the last point with the facility and snapshots it); else the facility that best suits the
+  arrival direction, flown direct. Nothing eligible → `landAtEnd = false` (fly there and hold).
+* **Destination a facility**: (1) a route that already names the arrival (`pts[n-1].proc`) is
+  **recorded**, not re-chosen; (2) a plan already lined up (`APPR_STRAIGHT_IN_DEG`) is left alone;
+  (3) else `APR.join`.
 
-1. **Already flying one** (`APR.established`). The plan's tail is a tail of a published pattern
-   *and* it arrives **along** the pattern rather than merely at a fix of it. Courses are built out
-   of the same fixes procedures are, so this is ordinary rather than exceptional. Nothing is
-   spliced, but the pattern is **recorded** — the published minimum and the missed approach are
-   properties of the procedure, not of whoever assembled the point list.
-2. **Already straight in** (`APPR_STRAIGHT_IN_DEG`, 20°). Leave it alone: a plan lined up on the
-   runway must not be turned away from it. Case 1 running first is what makes this safe, via
-   `APR.onPattern`.
-3. **Otherwise choose one** (`APR.choose`), trim whatever tail of it the plan had blundered onto,
-   peel back any en-route fix left standing behind the join, and splice.
+**`APR.join`** costs every candidate at every fix **up to its IAF** with `APR.cost` (metres of
+track + `APPR_TURN_WEIGHT · R · (t1 + t2)`, from where the plan *arrives*, `APR.arrival`); a join
+anywhere but the first fix must pass `APPR_JOIN_MAX_DEG` on both turns. It peels back en-route
+fixes the join would turn back to (the WAX fix), splices the fixes, records the arrival
+(`NAV.apprName/apprFrom/apprGa`) and sizes the circling laps (`APR.circleArr`, 09 §3.7).
+Because a procedure's fixes are its own points, no course can coincide with one — the old
+`flownRun`/`inTrim` apparatus is gone.
 
-`APR.cost` is "most suitable" made concrete: **metres of track** — the run-in to the join fix,
-the rest of the pattern, and `APPR_TURN_WEIGHT · R · (t1 + t2)` for the two turns the join
-demands. That turn charge is what makes a pattern *behind* the aircraft lose to a longer one
-ahead of it, i.e. what makes this a choice by position **and** heading.
+**Eligibility** (`APR.eligible`): a narrow strip is never offered to a `CFG.ATC.WIDE` airframe.
 
-It is costed from where the **plan arrives**, not where the aircraft is parked (`APR.arrival`) —
-choosing off the parked position would pick the wrong side of the aerodrome on every plan that
-turns on the way. A direct-to is the one case where the two coincide.
+**Arming** (`APR.due`): once the plan is past the arrival's **first** fix, or within
+`APPR_ARM_M`, whichever first — not at the mere join, or a DIRECT-TO (whose plan is nothing but
+the arrival) would hand the vertical, and terrain avoidance with it, to the FMS for the whole
+cruise. `APR.arm` holds the altitude it joins at: `APR.cruiseAlt()` = ALT-AP's selection, heard
+on `CFG.PROC.ALTAP_PROTOCOL` (`APR.altapLoop` only listens), else the current altitude.
 
-**`APPR_JOIN_MAX_DEG` (90°) is the whole of the WAX fix.** Measured around WAX: clean joins are
-0–13°, bad ones 99–156°. The auto-router's route to WAX ends `…, DSWAE, KOBUL, WAUZA, WAX` —
-WAX_APPR1's last two fixes in the right order — which the old rule read as "established, nothing
-to splice". It is not: the leg in from DSWAE meets the procedure 71° across its own track and
-the aircraft then had to reverse 156° at KOBUL. And an *angle alone* was the second half of the
-bug: WAX_APPR1's last leg is 514 m straight up the centreline, so that same route arrived
-"lined up" and the whole procedure was skipped — minimum, missed approach and all. The honest
-distinction is not how long the aligned run is, it is whether the plan is **sitting on** a
-procedure it has already been found not to be flying.
+**The vertical** is `LND.gaTick`'s waypoint branch with the constraints:
 
-**`APR.inTrim` keeps a mid-procedure join honest:** a join anywhere but the published entry may
-only be made at a fix the plan was *already routed through*. Without it the cheapest join is
-always the pattern's **last** fix and every direct-to truncates the procedure to its final leg —
-measured, DIRECT TMV from 12 km west collapsed a five-fix procedure to a bare TAIMU.
+```
+path = min( field + togo · gsTan,                 -- the glidepath extended back
+            min over fixes k ahead of (hi_k + d_k · gsTan) )   -- alt<= windows, same slope
+want = min(joinAlt, path)   (feed-forward −gs·gsTan when the ramp binds)
+want = max(want, lo of the fix being flown to)    -- alt>= floor, held until it is passed
+```
 
-**`APPR_ARM_M` (12 000 m) is distance still to fly, not "reached the first fix"** — because a
-direct-to's plan is *nothing but* the pattern, and without it such a landing would be flown at
-the published minimum, at approach speed, from the far side of the world.
+With no tags this is exactly the old go-around-circuit profile. **Speed**: the whole arrival is
+capped at `APPR_SPEED` once armed, and `spd<=` tags go into the baked profile
+(`PLAN.capLimits`), so it brakes for them in advance like a bend.
+
+**Measured under the stub harness** (2026-12-01, `_airways/`, data with a test loop at WAXAA02):
+DIRECT WAX from 600 m with ALT-AP at 600 got three laps; the target held 600 through the first
+pass and rode the glidepath down through the laps to 261 m at a 300 m ceiling, 200 m at the last
+180 m floor, 143 m on final. **None of it has been flown.**
 
 ---
 
@@ -621,7 +621,10 @@ only if `DEP.plan` finds the aircraft:
 * at a near-standstill (`MAX_GS`, 3 m/s — a low pass is not a take-off),
 * within `GROUND_AGL` of a published `rwy` record's surveyed elevation, inside its strip
   (`STRIP_HALFW` either side of the centreline, `STRIP_MARGIN` past either end),
-* and not reported **airborne** by a live squat switch (a hover a metre up is not a take-off).
+* and not reported **airborne** by a live squat switch (a hover a metre up is not a take-off) —
+  **when `CFG.DEP.SQUAT_VETO` is true**. It is false on Scout (#74): its switch reads not-down on
+  a runway (deplog.txt, WAX, 2026-12-02), so there height and speed alone decide, and the
+  disagreement is logged. Every squat change is logged too (`deplog.txt`, `_docs/12` §10b).
 
 Every published direction of every strip the aircraft stands on is a candidate (`DEP.candidate`),
 and the cheapest wins. **Departures are flown only in a direction `landing.db` publishes**: a
@@ -725,6 +728,52 @@ and one committed mid-approach went on ignoring ALT-AP for good. Now a commit th
 landing, a published pattern or a departure sends `cancel` — unless a new departure takes the
 channel straight over, which a cancel would only release for a tick. `ATC.divert` had found this
 for itself; it now relies on the commit's.
+
+---
+
+## 7c. Departure procedures (airways format, 2026-12-01)
+
+A `dep` record and its numbered points (09 §3.4). Configured in `apconf.lua`'s `CFG.PROC`; every
+value there is **unflown**.
+
+**From a strip** — inside `DEP.plan` (§7b). For each strip end the aircraft stands on:
+
+* the plan already **names** a departure (course.db) → only that departure's end, nothing spliced,
+  but its last fix is carried as `c.sidN` so its **vertical** is flown as a spliced one's is.
+  "Names" means `DEP.namedDep`: past the plan's leading points at this aerodrome, the first fix
+  is a departure's **first** fix. A departure's fixes further down do not count — the auto-router
+  walks the course graph both ways and will route INTO an aerodrome backwards down its departure
+  (2026-12-02: Scout on TMU18, "to WAX" solved `TMU18,…,QATON,WAXDA05…01,WAX`; reading that as
+  "named" ruled out every strip but WAX's and Scout lifted off TMU's runway instead of running
+  it). `DEP.padPlan` uses the same test;
+* the end publishes departures → one candidate per departure: `DEP.withSid` builds the list
+  *departure fixes (+ circling laps, `APR.circleDep`) + the route from where the departure's last
+  fix joins it* (`bestResumeIndex` from that fix on its last leg's heading; the route's leading
+  points at this aerodrome dropped), runs `collapseReversals` over it, and `DEP.candidate` costs it
+  like any other (`c.pts`, `c.sidN`, `c.apprFrom` carried into `DEP.install`);
+* the **strip** publishes none at either end → either end, as before;
+* the strip publishes one only at its **other** end → this end is not used. *The procedure
+  decides which end of a strip is used, landing or leaving.*
+
+A departure's first fix is always the first fix flown (never resumed past). Without a departure,
+the route's leading points at the departure aerodrome (its reference point beside the strip, say)
+are dropped as on-strip points are.
+
+**From a pad** — `DEP.padPlan` at commit, when parked (`DEP.MAX_GS`, `GROUND_AGL`) within
+`CFG.PROC.PAD_DEP_R` of a pad that publishes departures: the cheapest is spliced at the head,
+phase **`SIDREADY`** (owns nothing) until AP-NAV is on, then **`SID`**.
+
+**The vertical** (`DEP.sidTick`, phase `SID` — entered from `CLIMB` at `CLIMB_AGL` when a
+departure is in the plan): `want = max(field + CLIMB_AGL, highest alt>= still ahead in the
+departure, ALT-AP's selection)`, capped by the `alt<=` of the fix being flown to;
+`vs = clamp((want − y) · CFG.PROC.ALT_KP, −RWY_VS_MAX, CFG.PROC.CLIMB_VS)`, sent as `descend` with
+`dep = true`. Past the departure's last fix (`DEP.sidLast`), or AP-NAV off → `cancel` (ALT-AP
+restores its pick). An ALT-AP tap → `release`. Terrain avoidance stands down inside it, as in
+`CLIMB`. `spd<=` tags are in the baked profile (`PLAN.capLimits` runs in `DEP.install` too).
+
+**Circling laps** for a departure are sized at `CFG.PROC.CLIMB_GRAD`, which assumes the
+departure is flown at about `CFG.DEP.SPEED` — tag its fixes `spd<=`, or it is flown faster,
+climbs shallower and the laps come out too few.
 
 ---
 

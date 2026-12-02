@@ -620,6 +620,10 @@ CFG.DEP = {
     GROUND_AGL   = 3.0,    -- m: hull bottom within this of the runway's surveyed elevation.
                            -- A live squat switch saying "airborne" vetoes it whatever this says.
     MAX_GS       = 3.0,    -- m/s: only from a near-standstill -- a low pass is not a take-off
+    -- Does a squat switch reading NOT DOWN veto the departure? true = it does (the switch is
+    -- trusted to sense the runway). With false, only GROUND_AGL and MAX_GS decide "standing on
+    -- the strip"; the switch's disagreement is logged to deplog.txt.
+    SQUAT_VETO   = true,
     -- THE TAKE-OFF ROLL ---------------------------------------------------------------------
     VR           = 30,     -- m/s: rotation speed. Rotates here, or RWY_STOP_MARGIN short of the
                            -- far end whatever the speed. With ROLL_ACCEL this sets the roll,
@@ -1376,6 +1380,30 @@ CFG.PALETTE = {
         magenta   = 0xd040d0 },
 }
 CFG.HSI_TEXT_SCALE = 0.5   -- the instrument monitor's text scale (smaller = more cells)
+
+-- DEPARTURE / ARRIVAL PROCEDURES (airways format, 2026-12-01) ------------------------------
+-- landing.db's `dep`/`arr` records and their own numbered points in points.db, with per-fix
+-- `iaf`, `alt>=`, `alt<=` and `spd<=` tags and circling loops. See _docs/09 and _docs/02 §7c.
+-- EVERY NUMBER HERE IS UNFLOWN (2026-12-01): the starting values below are derived from this
+-- file's own CFG.DEP / LG figures, not measured.
+CFG.PROC = {
+    PREFER_PAD     = true,  -- a VTOL flown "to TMU" lands on TMU's pad, as it did before the airways format
+                        -- made TMU an aerodrome. false = take an arrival onto a strip instead.
+    ALTAP_PROTOCOL = "aertogekiss_altap",  -- the altitude selector's broadcast to the UAC; the FMS only
+                        -- LISTENS, to learn ALT-AP's selection (must match altcom.lua line ~98)
+    ALTAP_STALE    = 5,      -- s: a selection older than this is not believed (the selector
+                        -- broadcasts once a second while a panel is selected)
+    CLIMB_GRAD     = 0.075,  -- climb per metre flown, used ONLY to size a departure's circling
+                        -- laps at plan time. = CLIMB_VS / CFG.DEP.SPEED, i.e. it assumes the
+                        -- departure is flown at about DEP.SPEED -- tag its fixes `spd<=` or it
+                        -- is flown faster, climbs shallower, and the laps come out too few
+    MAX_LAPS       = 4,      -- most laps of one circling loop a plan may contain
+    ALT_KP         = 0.10,   -- m/s per metre of error, the vertical through a departure (as
+                        -- LG.RWY_GA_ALT_KP is through an arrival)
+    CLIMB_VS       = 3.0,    -- m/s: most climb commanded through a departure (= CFG.DEP.CLIMB_VS)
+    PAD_DEP_R      = 30,     -- m: parked this close to a pad that publishes departures, a plan
+                        -- commit flies one off it
+}
 
 return CFG
 

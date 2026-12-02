@@ -31,6 +31,10 @@ fi
     echo "--- $(date -Is) ---"
     nice -n 15 ionice -c 3 java -Xmx2g -jar "$SERVER/terrainbuild.jar" update \
         --threads 2 --max-regions 64 --throttle-ms 25 --radius 8000 "$@"
+    # ...and the Stevensen Chart's relief texture for whatever changed (heightmaps only: cheap;
+    # written to relief/ beside the jar -- point the chart's config.json relief_dir there).
+    # Only regions the terrain database covers; a region is redone when its .mca is newer.
+    nice -n 15 ionice -c 3 java -Xmx1g -jar "$SERVER/terrainbuild.jar" relief --threads 2 --quiet
 } >> "$LOG" 2>&1
 
 # Keep the log from growing without bound.

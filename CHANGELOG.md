@@ -1,5 +1,76 @@
 # Changelog
 
+## 2026-12-02 — airways, the Stevensen Chart, a corrected terrain survey
+
+Mirrored from the author's development fleet after a flight test of the new departures and
+arrivals (FMS from *Aer Togekiss*'s #8 with its conf; nav data from the master server).
+
+> **This release changes the nav database format.** Old `landing.db` files are not read (the
+> `appr` records and point-keyed landing sites are gone). Update the nav data server, every FMS,
+> every HUD/GPWS, radar and ATC controller **together**, and convert your database first — see
+> "Upgrading" below.
+
+### Airways (FMS, nav data server, HUD/GPWS, radar, ATC controller)
+
+- **Departure and arrival procedures** (`<AERO>D<x>` / `<AERO>A<x>` headers in `landing.db`,
+  their own numbered fixes in `points.db`), with per-fix tags: `iaf`, `alt>=`, `alt<=`, `spd<=`.
+  Arrivals descend inside their windows on the glidepath extended back; departures climb to their
+  floors before handing the vertical back to ALT-AP; speed caps are braked for in advance.
+- **Circling loops** on any fix (`<fix>C01…`), flown as many laps as the height change needs —
+  decided when the plan is built, capped by `CFG.PROC.MAX_LAPS`.
+- **One record per runway strip** (`TMU18=rwy,startX,startZ,endX,endZ,alt,width`), named by
+  bearing; the other end (`TMU36`) is derived. `width` is `narrow`/`wide`, honoured by the FMS
+  and the ATC controller (`CFG.ATC.WIDE`). Helipads are `<AERO>H<nn>`.
+- **Aerodromes are destinations**: fly "to TMU" and the FMS picks a pad (`CFG.PROC.PREFER_PAD`)
+  or the cheapest eligible arrival and runway end for the aircraft's position and heading.
+- **Runway departures** fly the strip's published departure from the end it names, and pads can
+  publish departures too. `deplog.txt` on each FMS records why every commit did or did not depart
+  off a runway. Fixed: a plan whose route merely *passed through* another aerodrome's departure
+  was taken as naming it, which ruled out the runway the aircraft stood on.
+- **Nav data server**: watches its files, so an edit made outside it (by hand, by the chart) goes
+  out in ~1–2 s instead of on the next 30 s broadcast.
+
+### New
+
+| Folder | What it is |
+|---|---|
+| `stevensen-chart/` | **The Stevensen Chart**: a local web app (Python 3 + numpy + Pillow) showing your world's relief and the whole nav database Jeppesen-style, with an editor for every record, procedure suggestions with accept/reject, a runway line-up tool, and a checker that tests each procedure against every FMS's own `apconf.lua` and the terrain survey. Saves go straight to the nav data server's files. |
+| `tools/airways-convert/` | The converter from the old nav database format to this one. |
+
+### Terrain survey (`terrainbuild`)
+
+- **Fixed: heightmaps were decoded at 9 bits per entry in every chunk.** A world whose build limit
+  was raised saves wider heightmaps in every chunk written since; decoded at 9 bits they anchored
+  the ground far underground, so `groundAt()` read low and real landscape was charted as floating
+  obstacles (5 309 false obstacle chunks in the author's world). The highest charted top of each
+  chunk — what clearance uses — was never affected. **Run `build --force` once after upgrading.**
+- New `relief` command: the Stevensen Chart's map texture, from heightmaps only, also run by
+  `terrain-update.sh`.
+
+### Upgrading from 2026-11-18
+
+1. **Convert the nav database** on the machine holding the world:
+   `python3 tools/airways-convert/convert.py <old nav-data-server folder> <output folder>`. Its two
+   tables (`AERO_OF`, `NARROW`) describe the example database the previous release shipped —
+   edit them for your own. Read `convert.log` in the output (every judgement call is listed),
+   then copy the four `.db` files into the nav data server's computer folder. Converted arrivals
+   are flown from their first fix at the old minimum; redraw them in the chart when you can.
+2. **Update together**: `nav-data-server/`, every `flight-management-system/`, `gpws-hud/`,
+   `atc-radar/` and `atc-controller/` programs. Their conf files gained nothing except the FMS's.
+3. **`apconf.lua` gains required knobs** — the FMS will not boot without them and names the
+   missing one: the whole `CFG.PROC` block (`PREFER_PAD`, `ALTAP_PROTOCOL`, `ALTAP_STALE`,
+   `CLIMB_GRAD`, `MAX_LAPS`, `ALT_KP`, `CLIMB_VS`, `PAD_DEP_R`) and `CFG.DEP.SQUAT_VETO`. Copy
+   them from the shipped `apconf.lua` and change `ALTAP_PROTOCOL`'s prefix to your aircraft's.
+   `SQUAT_VETO = false` if your squat switch does not sense a runway (`deplog.txt` will say
+   "the squat switch says airborne" with the aircraft standing on the strip).
+4. **Terrain**: rebuild the jar (`terrainbuild/build.sh`) and run `java -jar terrainbuild.jar build
+   --force` once, then `relief` if you will use the chart.
+5. Optional: set up the chart (`stevensen-chart/README.md`).
+
+**Known limitation:** the auto-router treats routes as two-way and may fly a procedure backwards
+on the way into an aerodrome before the proper arrival is spliced on. Name the route where it
+matters.
+
 ## 2026-11-18 — sync with the development fleet
 
 The first release since 2026-08-22. Every program is mirrored from the author's development

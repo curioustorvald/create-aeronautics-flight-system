@@ -73,6 +73,7 @@ Almost every other file assumes it.
 | **work on the GPWS** | 07 | `gpwsconf.lua` |
 | **work on an instrument's drawing** | 11 §5–§6 | the existing solution in `altcom.lua` / `autopilot.lua`'s `TERR` |
 | **add an aerodrome, route or approach** | 09 §8 | edit on **#24**, not on an aircraft |
+| **draw / check a departure, arrival or circling loop** | [09](09-navigation-database.md) §3 | the **Stevensen Chart** ([`../stevensen-chart/README.md`](../stevensen-chart/README.md)) |
 | **add a computer or an airframe** | 10 §10 | 11 §4 (never regenerate a conf) |
 | **make the loop faster** | 00 §6 + 03 §12 | `uacprof.lua` **before** changing anything (12 §3) |
 | **find out why an aircraft did something** | 12 §2 (the flight recorder) | 12 §12 for the two patterns |

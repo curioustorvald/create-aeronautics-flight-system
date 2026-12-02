@@ -63,6 +63,9 @@ See [01-protocols.md](01-protocols.md) §7 for the message shapes and the client
 stage-then-swap discipline (which is identical in `autopilot.lua`, `atc.lua` and `gpws.lua`).
 
 * Broadcasts every 30 s, and **at once after any edit** — **re-reading the disk first, always**.
+  An edit made *outside* it (the Stevensen Chart, a hand edit) goes out ~1–2 s after the files
+  settle: `NET.watch` compares the four files' `fs.attributes` modification times each pass.
+  A client still applies it only on its next safe screen (the FMS: HOME or STATUS).
 * Answers a `pull` with a targeted sync, so a fresh FMS need not wait 30 s.
 * `rev` is a monotonic counter, persisted, for display and ordering only. **`stamp`** — a
   checksum of the three payloads — is what a client actually compares.
@@ -70,6 +73,8 @@ stage-then-swap discipline (which is identical in `autopilot.lua`, `atc.lua` and
   that is holding an update (parked on a data screen) or that cannot write one (full disk) says
   so in its ack, so it does not look identical to one that never heard the server.
 * `CLIENT_STALE` 90 s — longer than three broadcast intervals — before a client is shown silent.
+
+> **Airways format (2026-12-01):** #24's editor edits points (a procedure point keeps its tags) and courses; **landing records can only be browsed and deleted** here. Pads, strips and procedures are drawn in the Stevensen Chart or written by hand -- see 09 §4.
 
 ### Editing
 
@@ -203,6 +208,16 @@ protocol family and callsign and nowhere else.
 *Create: Aeronautics* gives an airframe its own pose off `sublevel`, but **nothing gives it the
 shape of the world**. Every terrain-derived GPWS mode was wired and unarmed, because a warning
 derived from a guess is worse than no warning. This computer is the missing half.
+
+> **Heightmap trap (found and fixed 2026-12-02).** A heightmap's entry width follows the world
+> height when the chunk was SAVED, and this world's limit was raised: 88.5% of chunks pack
+> 9 bits (37 longs), the 11.5% saved since pack **11** (52 longs). The classifier decoded all of
+> them at 9 until 2026-12-02, which anchored the ground of 5 466 chunks 24-176 m underground --
+> `groundAt()` read low there and 5 309 false obstacles were charted (the real landscape, as a
+> "floating" mass). The highest charted top per chunk, which clearance uses, was never affected.
+> `decodeHeightmapW` takes the width from the array length; the database was rebuilt in full.
+> Ceiling: the 48 levels stop at Y 320 though the world now builds to 1023 (three chunks of
+> snow above it, 2026-12-02). Numbers and backups in `TERRAIN.md`.
 
 ### Where the data comes from
 
